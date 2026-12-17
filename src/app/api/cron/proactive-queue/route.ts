@@ -67,6 +67,12 @@ export async function GET(req: NextRequest) {
 
   await admin.from('wa_outreach_queue').update({ status: 'sent', sent_at: new Date().toISOString() }).eq('id', item.id)
 
+  // Lidia takes over — keep (or restore) bot_active so she handles replies
+  await admin
+    .from('whatsapp_conversations')
+    .update({ bot_active: true })
+    .eq('id', conversationId)
+
   console.log(`[ProactiveQueue] ✅ ${item.nombre ?? item.phone}`)
   return NextResponse.json({ status: 'ok', sent_to: item.nombre, phone: item.phone, message_id: sent.id })
 }
