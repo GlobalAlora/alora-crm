@@ -14,6 +14,12 @@
     { "path": "/api/cron/ticket-followups",    "schedule": "0 13 * * *" },
     { "path": "/api/cron/noshow-followup",       "schedule": "0 12 * * *" },
     { "path": "/api/cron/lidia-weekly-report",   "schedule": "0 12 * * 1" },
-    { "path": "/api/cron/portal-session-cleanup", "schedule": "0 3 * * *" }
+    { "path": "/api/cron/portal-session-cleanup", "schedule": "0 3 * * *" },
+
+    { "path": "/api/cron/proactive-queue", "schedule": "0 12 * * *"  },
+    { "path": "/api/cron/proactive-queue", "schedule": "45 12 * * *" },
+    { "path": "/api/cron/proactive-queue", "schedule": "30 13 * * *" },
+    { "path": "/api/cron/proactive-queue", "schedule": "15 14 * * *" },
+    { "path": "/api/cron/proactive-queue", "schedule": "0 15 * * *"  }
   ]
 }
