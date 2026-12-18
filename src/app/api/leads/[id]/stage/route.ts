@@ -15,12 +15,19 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
 
   const body = await req.json()
-  const { estado_pipeline, fecha_reunion } = body as { estado_pipeline: PipelineStage; fecha_reunion?: string | null }
+  const { estado_pipeline, fecha_reunion, motivo_perdida, motivo_perdida_detalle } = body as {
+    estado_pipeline: PipelineStage
+    fecha_reunion?: string | null
+    motivo_perdida?: string | null
+    motivo_perdida_detalle?: string | null
+  }
 
   const result = await changeLeadStage(supabase, {
     leadId: id,
     estado_pipeline,
     fecha_reunion,
+    motivo_perdida,
+    motivo_perdida_detalle,
     userId: user.id,
   })
 

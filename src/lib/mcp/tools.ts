@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { PipelineStage, PmPriority, ProjectTaskEstado } from '@/types'
 import { changeLeadStage } from '@/lib/lead-stage'
+import { LOSS_REASON_KEYS } from '@/lib/loss-reasons'
 import { updateLead } from '@/lib/lead-update'
 import { normaliseVencimiento } from '@/lib/tz'
 import { sendTaskAssignmentEmail } from '@/lib/task-emails'
@@ -687,6 +688,12 @@ const moverLeadEtapa: ToolDef = {
       lead: { type: 'string', description: 'Id del lead o texto para identificarlo.' },
       etapa: { type: 'string', description: 'Key de la etapa destino (ver listar_etapas).' },
       fecha_reunion: { type: 'string', description: 'Solo para reunion_reservada: fecha/hora ISO de la reunión.' },
+      motivo_perdida: {
+        type: 'string',
+        enum: LOSS_REASON_KEYS,
+        description: 'OBLIGATORIO si etapa = cliente_perdido. precio, competencia (eligió a otro), hacerlo_solo, sin_respuesta, no_es_momento, proyecto_cancelado, mal_fit, nuestra_falla u otro. Si no lo sabés, preguntale al usuario: no lo inventes.',
+      },
+      motivo_perdida_detalle: { type: 'string', description: 'Opcional: detalle del motivo (qué dijo el lead, qué otra opción eligió, etc.).' },
     },
   },
   annotations: WRITE,
@@ -694,7 +701,13 @@ const moverLeadEtapa: ToolDef = {
     const leadId = await resolveLeadId(db, args.lead)
     const etapa = str(args.etapa)
     if (!etapa) throw new ToolError('Falta la etapa destino.')
-    const r = await changeLeadStage(db, { leadId, estado_pipeline: etapa as PipelineStage, fecha_reunion: str(args.fecha_reunion) ?? null, userId })
+    if (etapa === 'cliente_perdido' && !LOSS_REASON_KEYS.includes(str(args.motivo_perdida) ?? '')) {
+      throw new ToolError(`Para pasar a cliente_perdido hace falta el motivo de pérdida (motivo_perdida): ${LOSS_REASON_KEYS.join(', ')}. Preguntale al usuario cuál es; no lo asumas.`)
+    }
+    const r = await changeLeadStage(db, {
+      leadId, estado_pipeline: etapa as PipelineStage, fecha_reunion: str(args.fecha_reunion) ?? null, userId,
+      motivo_perdida: str(args.motivo_perdida) ?? null, motivo_perdida_detalle: str(args.motivo_perdida_detalle) ?? null,
+    })
     if (!r.ok) throw new ToolError(r.error === 'Etapa inválida' ? `Etapa inválida: "${etapa}". Usá listar_etapas para ver las keys.` : r.error)
     return { ok: true, lead: fullName(r.data as { nombre?: string; apellido?: string; empresa?: string }), de: r.estado_anterior, a: etapa }
   },

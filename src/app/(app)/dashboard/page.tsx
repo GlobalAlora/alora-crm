@@ -105,6 +105,13 @@ interface AnalyticsData {
     valor_total_usd: number
     etapa_perdida_promedio: string | null
   }[]
+  motivos_perdida: {
+    motivo: string
+    label: string
+    cantidad: number
+    valor_usd: number
+    valor_ars: number
+  }[]
   por_fuente: {
     fuente: string
     label: string
@@ -935,6 +942,32 @@ export default function DashboardPage() {
           )}
         </section>
       </div>
+
+      {/* ── Motivos de pérdida ───────────────────────────────────────────────── */}
+      <section className="bg-white rounded-xl border border-slate-200 p-4 md:p-6">
+        <SectionHeader icon={TrendingUp} title="Por qué se pierden" subtitle="Motivo registrado en los leads cerrados como perdidos en el período — el monto es el de sus propuestas rechazadas" />
+        {loadingAnalytics ? <Skel h="h-40" /> : !a?.motivos_perdida?.length ? (
+          <p className="text-sm text-slate-400 text-center py-6">Sin leads perdidos en el período</p>
+        ) : (
+          <div className="space-y-2">
+            {a.motivos_perdida.map(row => {
+              const maxC = a.motivos_perdida[0]?.cantidad ?? 1
+              return (
+                <div key={row.motivo} className="flex items-center gap-2">
+                  <span className={cn('text-xs font-medium w-44 flex-shrink-0 truncate', row.motivo === 'sin_motivo' ? 'text-slate-400' : 'text-slate-600')}>{row.label}</span>
+                  <div className="flex-1 h-5 bg-slate-100 rounded overflow-hidden">
+                    <div className="h-full rounded" style={{ width: `${(row.cantidad / maxC) * 100}%`, backgroundColor: row.motivo === 'sin_motivo' ? '#cbd5e1' : '#ef4444' }} />
+                  </div>
+                  <span className="text-xs font-semibold text-slate-700 w-6 text-right">{row.cantidad}</span>
+                  <span className="text-xs text-slate-400 w-40 text-right hidden md:block">
+                    {row.valor_usd > 0 && formatUSD(row.valor_usd)}{row.valor_usd > 0 && row.valor_ars > 0 && ' · '}{row.valor_ars > 0 && formatARS(row.valor_ars)}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
 
       {/* ── S7: Ingreso de leads ─────────────────────────────────────────────── */}
       <section className="bg-white rounded-xl border border-slate-200 p-4 md:p-6">

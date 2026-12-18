@@ -3,6 +3,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import type { PipelineStage } from '@/types'
 import { ensureLeadDriveFolder } from '@/lib/google-drive'
 import { createProjectForLead } from '@/lib/projects'
+import { LOSS_REASON_KEYS, lossReasonLabel } from '@/lib/loss-reasons'
 
 /**
  * Lógica compartida para cambiar la etapa de pipeline de un lead.
@@ -36,12 +37,18 @@ export async function changeLeadStage(
     estado_pipeline: PipelineStage
     fecha_reunion?: string | null
     userId: string
+    /** Obligatorio al pasar a cliente_perdido (ver src/lib/loss-reasons.ts). */
+    motivo_perdida?: string | null
+    motivo_perdida_detalle?: string | null
   },
 ): Promise<ChangeLeadStageResult> {
-  const { leadId: id, estado_pipeline, fecha_reunion, userId } = params
+  const { leadId: id, estado_pipeline, fecha_reunion, userId, motivo_perdida, motivo_perdida_detalle } = params
 
   if (!estado_pipeline) {
     return { ok: false, status: 400, error: 'Etapa inválida' }
+  }
+  if (estado_pipeline === 'cliente_perdido' && !(motivo_perdida && LOSS_REASON_KEYS.includes(motivo_perdida))) {
+    return { ok: false, status: 400, error: 'Indicá el motivo de pérdida del lead.' }
   }
   const { data: stageRow } = await db
     .from('pipeline_stages')
@@ -92,6 +99,16 @@ export async function changeLeadStage(
     updates['fecha_cierre'] = null
   }
 
+  // Loss reason lives only while the lead is lost: set it on entry, clear it on exit.
+  const detalle = motivo_perdida_detalle?.trim() || null
+  if (estado_pipeline === 'cliente_perdido') {
+    updates['motivo_perdida'] = motivo_perdida
+    updates['motivo_perdida_detalle'] = detalle
+  } else if (current.estado_pipeline === 'cliente_perdido') {
+    updates['motivo_perdida'] = null
+    updates['motivo_perdida_detalle'] = null
+  }
+
   const { data, error } = await db
     .from('leads')
     .update(updates)
@@ -106,8 +123,14 @@ export async function changeLeadStage(
     lead_id: id,
     user_id: userId,
     tipo: 'cambio_estado',
-    descripcion: `Etapa cambiada a "${estado_pipeline}"`,
-    metadata: { estado_anterior: current.estado_pipeline, estado_nuevo: estado_pipeline },
+    descripcion: estado_pipeline === 'cliente_perdido'
+      ? `Etapa cambiada a "cliente_perdido" — motivo: ${lossReasonLabel(motivo_perdida)}${detalle ? ` (${detalle})` : ''}`
+      : `Etapa cambiada a "${estado_pipeline}"`,
+    metadata: {
+      estado_anterior: current.estado_pipeline,
+      estado_nuevo: estado_pipeline,
+      ...(estado_pipeline === 'cliente_perdido' ? { motivo_perdida } : {}),
+    },
   })
 
   // Record stage history (ignore error if table doesn't exist yet)

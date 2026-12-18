@@ -182,6 +182,8 @@ export interface Lead {
   fecha_propuesta: string | null
   fecha_followup: string | null
   fecha_cierre: string | null
+  motivo_perdida: string | null                 // only meaningful when estado_pipeline = cliente_perdido
+  motivo_perdida_detalle: string | null
   fecha_inicio_proyecto: string | null
   fecha_cierre_proyecto: string | null
   lider_tecnico_id: string | null

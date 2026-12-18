@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils'
 import type { Lead, PipelineStage } from '@/types'
 import { useActivePipelineStages } from '@/hooks/usePipelineStages'
 import { StatusBadge } from '@/components/shared/StatusBadge'
+import { LossReasonModal } from '@/components/shared/LossReasonModal'
 
 interface StageSelectorProps {
   leadId: string
@@ -20,8 +21,11 @@ export function StageSelector({ leadId, estadoPipeline, onStageChange }: StageSe
   const qc = useQueryClient()
   const [open, setOpen] = useState(false)
 
+  const [askLoss, setAskLoss] = useState(false)
+
   const stageMutation = useMutation({
-    mutationFn: (stage: PipelineStage) => leadsApi.moveStage(leadId, stage),
+    mutationFn: ({ stage, loss }: { stage: PipelineStage; loss?: { motivo_perdida: string; motivo_perdida_detalle?: string | null } }) =>
+      leadsApi.moveStage(leadId, stage, undefined, loss),
     onSuccess: (updated) => {
       qc.invalidateQueries({ queryKey: ['leads'] })
       qc.invalidateQueries({ queryKey: ['lead', leadId] })
@@ -51,8 +55,12 @@ export function StageSelector({ leadId, estadoPipeline, onStageChange }: StageSe
               <button
                 key={s.value}
                 onClick={() => {
-                  stageMutation.mutate(s.value)
                   setOpen(false)
+                  if (s.value === 'cliente_perdido' && estadoPipeline !== 'cliente_perdido') {
+                    setAskLoss(true)
+                    return
+                  }
+                  stageMutation.mutate({ stage: s.value })
                 }}
                 className={cn(
                   'w-full text-left px-4 py-2 text-sm transition-colors hover:bg-slate-50',
@@ -73,6 +81,18 @@ export function StageSelector({ leadId, estadoPipeline, onStageChange }: StageSe
             ))}
           </div>
         </>
+      )}
+      {askLoss && (
+        <LossReasonModal
+          loading={stageMutation.isPending}
+          onCancel={() => setAskLoss(false)}
+          onConfirm={(motivo, detalle) =>
+            stageMutation.mutate(
+              { stage: 'cliente_perdido', loss: { motivo_perdida: motivo, motivo_perdida_detalle: detalle } },
+              { onSettled: () => setAskLoss(false) },
+            )
+          }
+        />
       )}
     </div>
   )

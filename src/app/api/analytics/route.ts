@@ -13,6 +13,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { lossReasonLabel } from '@/lib/loss-reasons'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { TIMEZONE, getArgentinaDateStr } from '@/lib/timezone'
 import { FOLLOWUP_TEXT } from '@/lib/whatsapp-followup'
@@ -190,7 +191,7 @@ export async function GET(req: NextRequest) {
       .select(`
         id, nombre, apellido, empresa, pais, fuente, estado_pipeline,
         fecha_ingreso, fecha_contacto, fecha_reunion, reunion_asistencia, reunion_asistencia_at, fecha_propuesta, fecha_cierre,
-        stage_updated_at, last_activity_at, created_at,
+        stage_updated_at, last_activity_at, created_at, motivo_perdida,
         propuestas(id, valor_usd, valor_ars, moneda, estado, created_at, updated_at)
       `)
       .is('deleted_at', null)
@@ -965,6 +966,24 @@ export async function GET(req: NextRequest) {
       propuestas: propuestasPorMoneda,
       por_pais: porPais,
       por_fuente: porFuente,
+      // Por qué se pierden los leads cerrados como "Cliente perdido" en el período.
+      motivos_perdida: (() => {
+        const rows = new Map<string, { cantidad: number; valor_usd: number; valor_ars: number }>()
+        for (const l of perdidos as Array<{ motivo_perdida?: string | null; propuestas?: Array<{ estado: string; valor_usd: number | null; valor_ars: number | null }> }>) {
+          const key = l.motivo_perdida ?? 'sin_motivo'
+          const row = rows.get(key) ?? { cantidad: 0, valor_usd: 0, valor_ars: 0 }
+          row.cantidad++
+          for (const p of l.propuestas ?? []) {
+            if (p.estado !== 'rechazada') continue
+            row.valor_usd += Number(p.valor_usd ?? 0)
+            row.valor_ars += Number(p.valor_ars ?? 0)
+          }
+          rows.set(key, row)
+        }
+        return Array.from(rows.entries())
+          .map(([motivo, v]) => ({ motivo, label: lossReasonLabel(motivo === 'sin_motivo' ? null : motivo), ...v }))
+          .sort((x, y) => y.cantidad - x.cantidad)
+      })(),
       ingreso_leads: {
         por_hora: porHora,
         por_dia_semana: porDiaSemana,

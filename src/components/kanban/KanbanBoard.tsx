@@ -18,6 +18,7 @@ import { PIPELINE_STAGES } from '@/types'
 import { leadsApi } from '@/lib/api'
 import { KanbanColumn } from './KanbanColumn'
 import { LeadCard } from './LeadCard'
+import { LossReasonModal } from '@/components/shared/LossReasonModal'
 import { useActivePipelineStages } from '@/hooks/usePipelineStages'
 
 interface KanbanBoardProps {
@@ -137,9 +138,12 @@ export function KanbanBoard({ onLeadClick }: KanbanBoardProps) {
   const displayLeads = optimisticLeads ?? leads
   const grouped = groupByStage(displayLeads)
 
+  // A drop onto "Cliente perdido" waits for the loss reason before the card actually moves.
+  const [pendingLoss, setPendingLoss] = useState<Lead | null>(null)
+
   const stageMutation = useMutation({
-    mutationFn: ({ id, stage }: { id: string; stage: PipelineStage }) =>
-      leadsApi.moveStage(id, stage),
+    mutationFn: ({ id, stage, loss }: { id: string; stage: PipelineStage; loss?: { motivo_perdida: string; motivo_perdida_detalle?: string | null } }) =>
+      leadsApi.moveStage(id, stage, undefined, loss),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['leads'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard'] })
@@ -190,6 +194,11 @@ export function KanbanBoard({ onLeadClick }: KanbanBoardProps) {
     if (!targetStage) return
 
     const stageChanged = draggedLead.estado_pipeline !== targetStage
+
+    if (stageChanged && targetStage === 'cliente_perdido') {
+      setPendingLoss(draggedLead)
+      return
+    }
 
     if (stageChanged) {
       // Optimistic: move card to new column at the end
@@ -269,6 +278,23 @@ export function KanbanBoard({ onLeadClick }: KanbanBoardProps) {
           </div>
         )}
       </DragOverlay>
+
+      {pendingLoss && (
+        <LossReasonModal
+          leadName={[pendingLoss.nombre, pendingLoss.apellido, pendingLoss.empresa].filter(Boolean).join(' · ')}
+          loading={stageMutation.isPending}
+          onCancel={() => setPendingLoss(null)}
+          onConfirm={(motivo, detalle) => {
+            const lead = pendingLoss
+            setOptimisticLeads(displayLeads.map((l) => (l.id === lead.id ? { ...l, estado_pipeline: 'cliente_perdido' } : l)))
+            setPendingLoss(null)
+            stageMutation.mutate(
+              { id: lead.id, stage: 'cliente_perdido', loss: { motivo_perdida: motivo, motivo_perdida_detalle: detalle } },
+              { onSettled: () => setOptimisticLeads(null) },
+            )
+          }}
+        />
+      )}
 
     </DndContext>
   )
