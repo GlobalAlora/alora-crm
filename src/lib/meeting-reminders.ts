@@ -18,7 +18,11 @@ function formatDateAR(date: Date): string {
   return `${DAYS[ar.getUTCDay()]} ${ar.getUTCDate()} de ${MONTHS[ar.getUTCMonth()]} a las ${ar.getUTCHours().toString().padStart(2, '0')}:${ar.getUTCMinutes().toString().padStart(2, '0')} hs`
 }
 
-async function reminderAlreadySent(admin: AdminClient, leadId: string, tipo: '24h' | '2h'): Promise<boolean> {
+type ReminderKind = '24h' | '2h' | 'team30' | 'team_start'
+
+const TEAM_ALERT_TO = ['walo@globalalora.com', 'somosglobalalora@gmail.com']
+
+async function reminderAlreadySent(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<boolean> {
   const { data } = await admin
     .from('activities')
     .select('metadata')
@@ -28,7 +32,7 @@ async function reminderAlreadySent(admin: AdminClient, leadId: string, tipo: '24
   return data.some((a: { metadata?: Record<string, unknown> }) => a.metadata?.recordatorio_tipo === tipo)
 }
 
-async function logReminder(admin: AdminClient, leadId: string, tipo: '24h' | '2h'): Promise<void> {
+async function logReminder(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<void> {
   await admin.from('activities').insert({
     lead_id:     leadId,
     user_id:     null,
@@ -163,6 +167,33 @@ async function send2hReminder(admin: AdminClient, lead: ReminderLead, meetingDat
   await logReminder(admin, lead.id, '2h')
 }
 
+// The lead reminders don't help if nobody on the team shows up: this one goes to the team itself.
+async function sendTeamAlert(admin: AdminClient, lead: ReminderLead, meetingDate: Date, kind: 'team30' | 'team_start'): Promise<void> {
+  const name      = [lead.nombre, lead.apellido].filter(Boolean).join(' ') || 'un lead'
+  const fullLabel = formatDateAR(meetingDate)
+  const meetLink  = lead.reunion_link ?? lead.calendar_event_url ?? null
+  const starting  = kind === 'team_start'
+  const title     = starting ? `🔴 Reunión AHORA con ${name}` : `⏰ Reunión en 30 min con ${name}`
+
+  notifyAll({ title, body: fullLabel, url: `/leads/${lead.id}` }).catch(() => {})
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:560px">
+      <h2 style="margin:0 0 12px">${title}</h2>
+      <p style="font-size:16px;margin:0 0 12px">📅 ${fullLabel}</p>
+      ${starting ? '<p style="margin:0 0 12px"><strong>La reunión está empezando. Si todavía no estás conectado, entrá ahora: el lead ya puede estar esperando.</strong></p>' : ''}
+      ${meetLink ? `<p style="margin:0 0 12px"><a href="${meetLink}" style="background:${BRAND};color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">🔗 Unirse a la videollamada</a></p>` : ''}
+      <p style="color:#6b7280;font-size:13px;margin:0">Ficha del lead: https://alora-crm.vercel.app/leads/${lead.id}</p>
+    </div>`
+
+  for (const to of TEAM_ALERT_TO) {
+    try { await sendGmail({ from: 'info@globalalora.com', to, subject: title, html }) }
+    catch (err) { console.error(`[Reminders] team alert email to ${to} failed:`, err) }
+  }
+
+  await logReminder(admin, lead.id, kind)
+}
+
 async function alertMissingAsistencia(admin: AdminClient): Promise<number> {
   const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString()
 
@@ -232,9 +263,17 @@ export async function runMeetingReminders(admin: AdminClient): Promise<{ sent24h
     const meetingMs  = new Date(`${lead.fecha_reunion}T${lead.reunion_hora}:00-03:00`).getTime()
     const hoursUntil = (meetingMs - now) / 3_600_000
 
-    if (hoursUntil < 0) { skipped++; continue }
-
     const meetingDate = new Date(meetingMs)
+
+    if (hoursUntil > -0.25 && hoursUntil <= 0.5) {
+      const kind = hoursUntil > 0.1 ? 'team30' : 'team_start'
+      if (!(await reminderAlreadySent(admin, lead.id, kind))) {
+        try { await sendTeamAlert(admin, lead as ReminderLead, meetingDate, kind) }
+        catch (err) { console.error(`[Reminders] team alert failed lead=${lead.id}:`, err) }
+      }
+    }
+
+    if (hoursUntil < 0) { skipped++; continue }
 
     if (hoursUntil >= 23 && hoursUntil <= 25) {
       if (await reminderAlreadySent(admin, lead.id, '24h')) { skipped++; continue }
