@@ -1868,7 +1868,9 @@ async function bookConfirmedSlot(
         + 'Si necesitás cambiar el horario o tenés alguna duda, escribime tranquilo 🙂'
 
     const sentConf = await sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body: confirmation })
-    if (sentConf) await admin.from('whatsapp_conversations').update({ bot_phase: 'faq', bot_next_question: null, bot_active: false }).eq('id', conversationId)
+    // Lidia stays active after confirming: the lead may write before/during the call (handlePostBookingMessage
+    // alerts the team in that window). followup_count=2 keeps the generic "¿seguís por ahí?" reminder away.
+    if (sentConf) await admin.from('whatsapp_conversations').update({ bot_phase: 'faq', bot_next_question: null, followup_count: 2 }).eq('id', conversationId)
 
     // Push notification to the team
     notifyAll({
@@ -2414,6 +2416,34 @@ async function handlePostBookingMessage(
 ): Promise<void> {
   const t = text.trim()
   if (!t) return
+
+  // A message around the meeting itself ("estoy conectada", "no hay nadie") must reach the team at once:
+  // nobody joining was the single most expensive failure so far.
+  const { data: mtg } = await admin.from('leads').select('nombre, apellido, fecha_reunion, reunion_hora').eq('id', leadId).maybeSingle()
+  if (mtg?.fecha_reunion && mtg.reunion_hora) {
+    const startMs = new Date(`${String(mtg.fecha_reunion).slice(0, 10)}T${String(mtg.reunion_hora).slice(0, 5)}:00-03:00`).getTime()
+    const minsFromStart = (Date.now() - startMs) / 60_000
+    if (minsFromStart > -30 && minsFromStart < 60) {
+      const who = [mtg.nombre, mtg.apellido].filter(Boolean).join(' ') || `+${phone}`
+      await alertTeam(admin, {
+        title: `💬 ${who} escribió en el horario de su reunión`,
+        lines: [
+          `«${t.replace(/\s+/g, ' ').slice(0, 200)}»`,
+          minsFromStart < 0 ? `Faltan ${Math.round(-minsFromStart)} min para la reunión.` : `La reunión empezó hace ${Math.round(minsFromStart)} min.`,
+        ],
+        path: `/leads/${leadId}`,
+      })
+      if (minsFromStart >= -5 && /(conect|ya entr|estoy (en|ah[ií]|list)|no (hay|veo|aparece|puedo)|sala|link|esper|nadie|where are you|waiting)/i.test(t)) {
+        await sendOutboundWhatsAppMessage(admin, {
+          conversationId, leadId, phone,
+          body: lang === 'en'
+            ? "Thanks for letting us know! 🙏 I've just alerted Walo to join right now."
+            : '¡Gracias por avisar! 🙏 Ya le avisé a Walo para que se conecte ahora mismo. Cualquier cosa, escribime por acá.',
+        })
+        return
+      }
+    }
+  }
 
   // Rescheduling is always honoured even after booking
   const wantsReschedule = /\b(otro|otra|otros|cambiar|reagendar|reprogramar|diferente|distinto|quiero otro|quiero otra|cambio|cambien|no me queda|no puedo ese|otro horario|otra fecha|otro dia|otro día|reschedule|change the time|different time|another time|another slot|another date)\b/i.test(t)

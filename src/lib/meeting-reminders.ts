@@ -2,7 +2,7 @@ import { sendGmail } from '@/lib/google-gmail'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { notifyAll } from '@/lib/push-notify'
-import { TEAM_ALERT_EMAILS, TEAM_ALERT_WHATSAPP, sendTeamWhatsApp } from '@/lib/team-alerts'
+import { TEAM_ALERT_EMAILS, TEAM_ALERT_WHATSAPP, alertTeam, sendTeamWhatsApp } from '@/lib/team-alerts'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -19,27 +19,43 @@ function formatDateAR(date: Date): string {
   return `${DAYS[ar.getUTCDay()]} ${ar.getUTCDate()} de ${MONTHS[ar.getUTCMonth()]} a las ${ar.getUTCHours().toString().padStart(2, '0')}:${ar.getUTCMinutes().toString().padStart(2, '0')} hs`
 }
 
-type ReminderKind = '24h' | '2h' | 'team30' | 'team_start'
+type ReminderKind = '24h' | '2h' | 'team30' | 'team_start' | 'asistencia'
 
-
-async function reminderAlreadySent(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<boolean> {
-  const { data } = await admin
-    .from('activities')
-    .select('metadata')
-    .eq('lead_id', leadId)
-    .eq('tipo', 'recordatorio')
-  if (!data || data.length === 0) return false
-  return data.some((a: { metadata?: Record<string, unknown> }) => a.metadata?.recordatorio_tipo === tipo)
+/**
+ * leads.fecha_reunion is a timestamptz (JSON "2026-12-18T00:00:00+00:00") and reunion_hora a time
+ * ("08:30:00"): take only the calendar day and HH:MM and read them as Argentina time.
+ */
+function meetingMsOf(fecha: string, hora: string): number {
+  return new Date(`${String(fecha).slice(0, 10)}T${String(hora).slice(0, 5)}:00-03:00`).getTime()
 }
 
-async function logReminder(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<void> {
-  await admin.from('activities').insert({
+/**
+ * Claims a reminder BEFORE sending it: the marker is stored as a regular note (activity_type has no
+ * "recordatorio" value) and, if it can't be stored, nothing is sent — so a failure never turns
+ * into the same message every 15 minutes. Returns true only for the single caller that got it.
+ */
+async function claimReminder(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<boolean> {
+  const { data: existing } = await admin
+    .from('activities')
+    .select('id')
+    .eq('lead_id', leadId)
+    .eq('tipo', 'nota')
+    .eq('metadata->>recordatorio_tipo', tipo)
+    .limit(1)
+  if (existing && existing.length > 0) return false
+
+  const { error } = await admin.from('activities').insert({
     lead_id:     leadId,
     user_id:     null,
-    tipo:        'recordatorio',
-    descripcion: `Recordatorio de reunión enviado (${tipo} antes)`,
+    tipo:        'nota',
+    descripcion: `[recordatorio ${tipo}] Aviso automático de reunión enviado.`,
     metadata:    { recordatorio_tipo: tipo },
   })
+  if (error) {
+    console.error(`[Reminders] could not claim ${tipo} for lead=${leadId}:`, error.message)
+    return false
+  }
+  return true
 }
 
 interface ReminderLead {
@@ -116,7 +132,6 @@ async function send24hReminder(admin: AdminClient, lead: ReminderLead, meetingDa
     })
   }
 
-  await logReminder(admin, lead.id, '24h')
 }
 
 async function send2hReminder(admin: AdminClient, lead: ReminderLead, meetingDate: Date): Promise<void> {
@@ -164,7 +179,6 @@ async function send2hReminder(admin: AdminClient, lead: ReminderLead, meetingDat
     })
   }
 
-  await logReminder(admin, lead.id, '2h')
 }
 
 // The lead reminders don't help if nobody on the team shows up: this one goes to the team itself.
@@ -198,13 +212,11 @@ async function sendTeamAlert(admin: AdminClient, lead: ReminderLead, meetingDate
     try { await sendTeamWhatsApp(admin, phone, waBody) }
     catch (err) { console.error(`[Reminders] team alert WhatsApp to ${phone} failed:`, err) }
   }
-
-  await logReminder(admin, lead.id, kind)
 }
 
+// Meeting ended (35 min after start) and nobody recorded whether it happened. Reaches the team on
+// WhatsApp + email; only meetings from the last 24 h, so old backlog doesn't flood the team.
 async function alertMissingAsistencia(admin: AdminClient): Promise<number> {
-  const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString()
-
   // Leads whose meeting already passed and asistencia was never set
   const { data: leads } = await admin
     .from('leads')
@@ -219,30 +231,21 @@ async function alertMissingAsistencia(admin: AdminClient): Promise<number> {
 
   let alerted = 0
   for (const lead of leads) {
-    const meetingMs = new Date(`${lead.fecha_reunion}T${lead.reunion_hora}:00-03:00`).getTime()
-    if (meetingMs > Date.now() - 3_600_000) continue // not yet 1h past
+    const meetingMs = meetingMsOf(lead.fecha_reunion, lead.reunion_hora)
+    if (Number.isNaN(meetingMs)) continue
+    const sinceStart = Date.now() - meetingMs
+    if (sinceStart < 35 * 60_000 || sinceStart > 24 * 3_600_000) continue
 
-    // Deduplicate: only alert once per lead
-    const { data: existing } = await admin
-      .from('activities')
-      .select('id')
-      .eq('lead_id', lead.id)
-      .eq('tipo', 'alerta_asistencia')
-      .maybeSingle()
-    if (existing) continue
+    if (!(await claimReminder(admin, lead.id, 'asistencia'))) continue
 
     const name = [lead.nombre, lead.apellido].filter(Boolean).join(' ') || 'un lead'
-    await notifyAll({
-      title: `📋 ¿Cómo fue la reunión con ${name}?`,
-      body:  'La reunión ya pasó — marcá la asistencia en el CRM para activar el follow-up automático.',
-      url:   `/leads/${lead.id}`,
-    })
-
-    await admin.from('activities').insert({
-      lead_id:     lead.id,
-      user_id:     null,
-      tipo:        'alerta_asistencia',
-      descripcion: 'Alerta enviada al equipo: reunión pasada sin marcar asistencia.',
+    await alertTeam(admin, {
+      title: `📋 ¿Se hizo la reunión con ${name}?`,
+      lines: [
+        `La reunión de las ${String(lead.reunion_hora).slice(0, 5)} hs ya pasó y no hay asistencia registrada.`,
+        'Marcá "se presentó" o "no se presentó" en la ficha: con "no se presentó" Lidia le escribe sola para reagendar.',
+      ],
+      path: `/leads/${lead.id}`,
     })
 
     alerted++
@@ -268,14 +271,15 @@ export async function runMeetingReminders(admin: AdminClient): Promise<{ sent24h
   let skipped = 0
 
   for (const lead of leads) {
-    const meetingMs  = new Date(`${lead.fecha_reunion}T${lead.reunion_hora}:00-03:00`).getTime()
+    const meetingMs  = meetingMsOf(lead.fecha_reunion, lead.reunion_hora)
+    if (Number.isNaN(meetingMs)) { skipped++; continue }
     const hoursUntil = (meetingMs - now) / 3_600_000
 
     const meetingDate = new Date(meetingMs)
 
     if (hoursUntil > -0.25 && hoursUntil <= 0.5) {
       const kind = hoursUntil > 0.1 ? 'team30' : 'team_start'
-      if (!(await reminderAlreadySent(admin, lead.id, kind))) {
+      if (await claimReminder(admin, lead.id, kind)) {
         try { await sendTeamAlert(admin, lead as ReminderLead, meetingDate, kind) }
         catch (err) { console.error(`[Reminders] team alert failed lead=${lead.id}:`, err) }
       }
@@ -284,13 +288,13 @@ export async function runMeetingReminders(admin: AdminClient): Promise<{ sent24h
     if (hoursUntil < 0) { skipped++; continue }
 
     if (hoursUntil >= 23 && hoursUntil <= 25) {
-      if (await reminderAlreadySent(admin, lead.id, '24h')) { skipped++; continue }
+      if (!(await claimReminder(admin, lead.id, '24h'))) { skipped++; continue }
       try { await send24hReminder(admin, lead as ReminderLead, meetingDate); sent24h++ }
       catch (err) { console.error(`[Reminders] 24h failed lead=${lead.id}:`, err) }
     }
 
     if (hoursUntil >= 0.25 && hoursUntil <= 2.5) {
-      if (await reminderAlreadySent(admin, lead.id, '2h')) { skipped++; continue }
+      if (!(await claimReminder(admin, lead.id, '2h'))) { skipped++; continue }
       try { await send2hReminder(admin, lead as ReminderLead, meetingDate); sent2h++ }
       catch (err) { console.error(`[Reminders] 2h failed lead=${lead.id}:`, err) }
     }

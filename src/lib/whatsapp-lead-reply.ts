@@ -20,6 +20,14 @@ function plain(html: string, max: number): string {
   return html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
 }
 
+const ASISTENCIA_LABEL: Record<string, string> = {
+  se_presento:     'se presentó',
+  no_se_presento:  'NO se presentó a la reunión',
+  cancelada_alora: 'la reunión la CANCELÓ ALORA, no el lead (hubo que disculparse)',
+  cancelada_lead:  'el lead canceló la reunión',
+  reagendo:        'el lead reagendó la reunión',
+}
+
 function money(p: { valor_usd: number | null; valor_ars: number | null; moneda: string | null }): string {
   if (p.valor_usd) return `USD ${p.valor_usd.toLocaleString('es-AR')}`
   if (p.valor_ars) return `ARS ${p.valor_ars.toLocaleString('es-AR')}`
@@ -70,7 +78,7 @@ export async function loadLeadContext(
     `Etapa del pipeline: ${lead.estado_pipeline}`,
     lead.servicios_interesados?.length ? `Servicios de interés: ${lead.servicios_interesados.join(', ')}` : null,
     lead.consulta_detallada ? `Qué busca: ${plain(lead.consulta_detallada, 500)}` : null,
-    lead.fecha_reunion ? `Última/próxima reunión: ${String(lead.fecha_reunion).slice(0, 10)}${lead.reunion_hora ? ` ${lead.reunion_hora}` : ''} (asistencia: ${lead.reunion_asistencia === 'se_presento' ? 'se presentó' : lead.reunion_asistencia ?? 'sin registrar — no se sabe si la reunión se hizo'})` : 'Reunión: ninguna registrada',
+    lead.fecha_reunion ? `Última/próxima reunión: ${String(lead.fecha_reunion).slice(0, 10)}${lead.reunion_hora ? ` ${lead.reunion_hora}` : ''} (asistencia: ${ASISTENCIA_LABEL[lead.reunion_asistencia ?? ''] ?? 'sin registrar — no se sabe si la reunión se hizo'})` : 'Reunión: ninguna registrada',
     propuestas?.length
       ? `Propuestas:\n${propuestas.map(p => `- ${plain(p.descripcion ?? 'Propuesta', 120)}${includeMoney ? ` · ${money(p)}${p.tipo_pago ? ` (${p.tipo_pago})` : ''}` : ''} · estado ${p.estado}${p.fecha_envio ? ` · enviada ${String(p.fecha_envio).slice(0, 10)}` : ''}`).join('\n')}`
       : 'Propuestas: ninguna',
