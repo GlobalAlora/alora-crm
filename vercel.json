@@ -18,10 +18,10 @@
 
     { "path": "/api/cron/unanswered-inbound", "schedule": "*/10 * * * *" },
 
-    { "path": "/api/cron/proactive-queue", "schedule": "0 12 * * 1-5"  },
-    { "path": "/api/cron/proactive-queue", "schedule": "45 12 * * 1-5" },
     { "path": "/api/cron/proactive-queue", "schedule": "30 13 * * 1-5" },
     { "path": "/api/cron/proactive-queue", "schedule": "15 14 * * 1-5" },
-    { "path": "/api/cron/proactive-queue", "schedule": "0 15 * * 1-5"  }
+    { "path": "/api/cron/proactive-queue", "schedule": "0 15 * * 1-5" },
+    { "path": "/api/cron/proactive-queue", "schedule": "45 15 * * 1-5" },
+    { "path": "/api/cron/proactive-queue", "schedule": "30 16 * * 1-5" }
   ]
 }

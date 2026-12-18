@@ -3,6 +3,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
+import { alertTeam } from '@/lib/team-alerts'
 import {
   generateReactivationMessage,
   reactivationSkipReason,
@@ -12,7 +13,7 @@ import {
 type AdminClient = ReturnType<typeof createAdminClient>
 
 // GET /api/cron/proactive-queue
-// Vercel Cron, weekdays 09:00–12:00 ART every 45 min (see vercel.json) → at most 5 messages/day,
+// Vercel Cron, weekdays 10:30–13:30 ART every 45 min (see vercel.json) → at most 5 messages/day,
 // paced so the WhatsApp number doesn't get flagged. Each run sends ONE message from wa_outreach_queue.
 //
 // Reactivation mode: touch 1 is written (and reviewable) when enqueued; touch 2 is scheduled
@@ -29,7 +30,7 @@ export async function GET(req: NextRequest) {
 
   // A skipped item must not burn the slot: keep looking (bounded) until one is actually sent.
   for (let attempt = 0; attempt < 8; attempt++) {
-    const { data: item } = await admin
+    const { data: item, error: queueError } = await admin
       .from('wa_outreach_queue')
       .select('id, phone, message, lead_id, nombre, touch, priority, created_at')
       .eq('status', 'pending')
@@ -39,6 +40,16 @@ export async function GET(req: NextRequest) {
       .order('created_at', { ascending: true })
       .limit(1)
       .maybeSingle()
+
+    if (queueError) {
+      // A DB error must never look like "empty queue" — that's how a permissions bug sent nothing in silence.
+      console.error('[ProactiveQueue] No se pudo leer la cola:', queueError.message)
+      await alertTeam(admin, {
+        title: '🚨 La cola de reactivación falló',
+        lines: [`No se pudo leer wa_outreach_queue: ${queueError.message}`, 'No se está enviando ningún mensaje de reactivación.'],
+      })
+      return NextResponse.json({ error: queueError.message }, { status: 500 })
+    }
 
     if (!item) {
       return NextResponse.json({ status: 'ok', message: skipped.length ? 'Cola sin envíos posibles' : 'Cola vacía', skipped })

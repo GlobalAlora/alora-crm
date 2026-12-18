@@ -47,7 +47,7 @@ export async function loadLeadContext(
 
   const [{ data: lead }, { data: propuestas }, { data: activities }, msgsRes] = await Promise.all([
     admin.from('leads')
-      .select('nombre, apellido, empresa, estado_pipeline, servicios_interesados, consulta_detallada, fecha_reunion, reunion_hora')
+      .select('nombre, apellido, empresa, estado_pipeline, servicios_interesados, consulta_detallada, fecha_reunion, reunion_hora, reunion_asistencia')
       .eq('id', leadId).maybeSingle(),
     admin.from('propuestas')
       .select('descripcion, valor_usd, valor_ars, moneda, tipo_pago, estado, fecha_envio')
@@ -70,7 +70,7 @@ export async function loadLeadContext(
     `Etapa del pipeline: ${lead.estado_pipeline}`,
     lead.servicios_interesados?.length ? `Servicios de interés: ${lead.servicios_interesados.join(', ')}` : null,
     lead.consulta_detallada ? `Qué busca: ${plain(lead.consulta_detallada, 500)}` : null,
-    lead.fecha_reunion ? `Última/próxima reunión: ${String(lead.fecha_reunion).slice(0, 10)}${lead.reunion_hora ? ` ${lead.reunion_hora}` : ''}` : 'Reunión: ninguna registrada',
+    lead.fecha_reunion ? `Última/próxima reunión: ${String(lead.fecha_reunion).slice(0, 10)}${lead.reunion_hora ? ` ${lead.reunion_hora}` : ''} (asistencia: ${lead.reunion_asistencia === 'se_presento' ? 'se presentó' : lead.reunion_asistencia ?? 'sin registrar — no se sabe si la reunión se hizo'})` : 'Reunión: ninguna registrada',
     propuestas?.length
       ? `Propuestas:\n${propuestas.map(p => `- ${plain(p.descripcion ?? 'Propuesta', 120)}${includeMoney ? ` · ${money(p)}${p.tipo_pago ? ` (${p.tipo_pago})` : ''}` : ''} · estado ${p.estado}${p.fecha_envio ? ` · enviada ${String(p.fecha_envio).slice(0, 10)}` : ''}`).join('\n')}`
       : 'Propuestas: ninguna',

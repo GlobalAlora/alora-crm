@@ -55,6 +55,7 @@ export async function generateReactivationMessage(
     '- Español rioplatense (vos). Cálido, humano, nada de tono de campaña. Máximo 1 emoji.\n' +
     `- ${loaded.firstName ? `Empezá saludando a ${loaded.firstName} por su nombre` : 'Saludá sin inventar el nombre'} y presentate como Lidia de Alora solo si no hay mensajes tuyos previos en el chat.\n` +
     '- Mencioná algo CONCRETO de su caso, tomado del contexto (el proyecto, lo que pidió, lo último que hablaron). Si el contexto no da nada concreto, no inventes: hablá en general.\n' +
+    '- Si la asistencia a la reunión figura "sin registrar", NO afirmes que charlaron: hablá de "la reunión que habíamos agendado". Si el chat muestra un problema que le impidió conectarse o una reprogramación pendiente, reconocelo con empatía y ofrecé reagendar.\n' +
     '- Reconocé el tiempo que pasó sin culpar ni presionar. Motivo honesto para escribir: cierre de año / planificar el próximo período. NO inventes novedades, promociones, descuentos, plazos ni urgencias.\n' +
     '- PROHIBIDO mencionar precios, montos, porcentajes o condiciones comerciales.\n' +
     '- No escribas horarios ni "respondé con un número": el sistema los agrega justo después de tu texto. Cerrá invitando a ver la propuesta/el proyecto en una llamada corta con Walo y avisando que le dejás algunos horarios abajo.\n' +
