@@ -9,6 +9,7 @@ import {
   generateReactivationMessage,
   reactivationSkipReason,
   REACTIVATION_NUDGE_DAYS,
+  NOT_A_PROSPECT,
   type OutreachMode,
 } from '@/lib/whatsapp-reactivation'
 
@@ -134,6 +135,7 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   let body = item.message
   if (!body && item.lead_id) body = await generateReactivationMessage(admin, { leadId: item.lead_id, touch: item.touch, mode })
   if (!body) return markFailed(admin, item.id, 'No se pudo generar un mensaje seguro (no se envía uno genérico)')
+  if (body === NOT_A_PROSPECT) return markSkipped(admin, item.id, 'según el chat no es un cliente potencial')
 
   const lang = existingConv?.bot_language === 'en' ? 'en' : 'es'
 

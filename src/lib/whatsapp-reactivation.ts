@@ -43,6 +43,9 @@ export async function reactivationSkipReason(admin: AdminClient, leadId: string)
  */
 export type OutreachMode = 'reactivation' | 'nurture'
 
+/** Returned by the nurture generator when the chat shows the person is not a real prospect. */
+export const NOT_A_PROSPECT = 'NO_APLICA'
+
 export async function generateReactivationMessage(
   admin: AdminClient,
   { leadId, touch, mode = 'reactivation' }: { leadId: string; touch: number; mode?: OutreachMode },
@@ -83,6 +86,7 @@ export async function generateReactivationMessage(
       }],
     })
     const text = response.content.find(b => b.type === 'text')?.text?.trim().replace(/^["“]|["”]$/g, '').trim()
+    if (mode === 'nurture' && text && text.toUpperCase().startsWith(NOT_A_PROSPECT)) return NOT_A_PROSPECT
     if (!text || text.length < 40 || text.length > 700) return null
     if (FORBIDDEN_RE.test(text)) {
       console.warn('[Reactivation] generated message rejected (commercial terms):', text.slice(0, 120))
@@ -100,9 +104,12 @@ function nurturePrompt(firstName: string | null, touch: number): string {
     'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el mensaje con el que RETOMÁS la conversación con una persona ' +
     'que le escribió a Alora consultando por un servicio, charló un poco con vos y dejó de contestar (todavía NO tuvo ninguna reunión con nosotros). ' +
     'Objetivo único: que acepte una llamada de 30 minutos, sin compromiso, con Walo.\n\n' +
-    'REGLAS:\n' +
+    `PRIMERO decidí si vale la pena escribirle. Respondé EXACTAMENTE ${NOT_A_PROSPECT} (y nada más) si el chat muestra que NO es un cliente potencial: busca empleo o quiere mandar un CV, ` +
+    'número equivocado, spam, otro bot o servicio de soporte, dijo que no le interesa ("no gracias", "no necesito"), o nunca dijo nada que se relacione con un proyecto digital. ' +
+    'Ante la duda razonable de que sí es un prospecto, escribí el mensaje.\n\n' +
+    'REGLAS DEL MENSAJE:\n' +
     '- Español rioplatense (vos). Cálido, humano, nada de tono de campaña. Máximo 1 emoji.\n' +
-    `- ${firstName ? `Empezá saludando a ${firstName} por su nombre` : 'Saludá sin inventar el nombre'}. Ya hablaron antes: no te presentes de nuevo ni digas "vi que quedamos en contacto".\n` +
+    `- ${firstName ? `Empezá saludando a ${firstName} por su nombre, salvo que parezca un alias o usuario (letras pegadas, números, símbolos): en ese caso saludá sin nombre` : 'Saludá sin inventar el nombre'}. Ya hablaron antes: no te presentes de nuevo ni digas "vi que quedamos en contacto".\n` +
     '- Mencioná algo CONCRETO de lo que pidió o contó (su negocio, el tipo de proyecto), tomado del contexto o del chat. Si no hay nada concreto, no inventes: hablá en general de su consulta.\n' +
     '- Motivo honesto para escribir: retomar lo que quedó pendiente de su consulta. NO inventes novedades, promociones, plazos ni urgencias, ni afirmes cosas que no estén en el contexto.\n' +
     '- Sin culpar ni presionar por el silencio. Dejá claro que es una charla corta, sin compromiso, para resolver sus dudas y ver si tiene sentido.\n' +
@@ -155,6 +162,15 @@ export async function enqueueReactivation(
 
     const message = await generateReactivationMessage(admin, { leadId, touch: 1, mode })
     if (!message) { results.push({ lead_id: leadId, status: 'skipped', reason: 'no se pudo generar un mensaje seguro', nombre, phone }); continue }
+    if (message === NOT_A_PROSPECT) {
+      // Remember the verdict so the daily job doesn't re-evaluate (and re-pay for) the same chat.
+      await admin.from('wa_outreach_queue').insert({
+        lead_id: leadId, phone, nombre: nombre || null, message: null, priority, kind: mode, touch: 1,
+        status: 'skipped', error_msg: 'según el chat no es un cliente potencial',
+      })
+      results.push({ lead_id: leadId, status: 'skipped', reason: 'según el chat no es un cliente potencial', nombre, phone })
+      continue
+    }
 
     const { error } = await admin.from('wa_outreach_queue').insert({
       lead_id: leadId, phone, nombre: nombre || null, message, priority, kind: mode, touch: 1,
