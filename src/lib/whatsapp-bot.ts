@@ -1138,6 +1138,9 @@ async function advanceQualifyingBot(
         .from('whatsapp_conversations')
         .update({ bot_phase: 'faq', bot_next_question: null })
         .eq('id', conversationId)
+      // Answer the message that triggered this instead of dropping it — otherwise the
+      // lead's first reply after a human/re-engagement message gets no response at all.
+      await handleFaqPhase(admin, { leadId, conversationId, phone, text, lang })
       return
     }
 
