@@ -2221,8 +2221,15 @@ async function handleFaqPhase(
   const t = text?.trim() ?? ''
 
   // Check upfront if the lead already has a meeting — this changes the whole routing
-  const { data: leadStageCheck } = await admin.from('leads').select('estado_pipeline').eq('id', leadId).maybeSingle()
-  const alreadyBooked = ['reunion_reservada', 'reunion_realizada', 'propuesta_en_armado', 'propuesta_enviada', 'follow_up', 'cliente_ganado'].includes(leadStageCheck?.estado_pipeline ?? '')
+  const { data: leadStageCheck } = await admin.from('leads').select('estado_pipeline, fecha_reunion').eq('id', leadId).maybeSingle()
+  // A stage past "reunión reservada" doesn't mean a meeting is still ahead: leads in follow_up /
+  // propuesta_enviada had their meeting already. They only count as booked if the meeting is today or later,
+  // otherwise Lidia has to offer new slots (e.g. a lead answering a re-engagement message).
+  const todayAR = new Date(Date.now() - 3 * 3_600_000).toISOString().slice(0, 10)
+  const hasUpcomingMeeting = !!leadStageCheck?.fecha_reunion && String(leadStageCheck.fecha_reunion).slice(0, 10) >= todayAR
+  const alreadyBooked =
+    leadStageCheck?.estado_pipeline === 'cliente_ganado' ||
+    (['reunion_reservada', 'reunion_realizada', 'propuesta_en_armado', 'propuesta_enviada', 'follow_up'].includes(leadStageCheck?.estado_pipeline ?? '') && hasUpcomingMeeting)
 
   if (alreadyBooked) {
     await handlePostBookingMessage(admin, { leadId, conversationId, phone, text: t, lang })
