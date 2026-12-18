@@ -67,10 +67,10 @@ export async function GET(req: NextRequest) {
 
   await admin.from('wa_outreach_queue').update({ status: 'sent', sent_at: new Date().toISOString() }).eq('id', item.id)
 
-  // Lidia takes over — keep (or restore) bot_active so she handles replies
+  // followup_count=2 saca la conversación del cron de recordatorios genéricos ("quedamos en contacto..."); Lidia igual responde si contestan
   await admin
     .from('whatsapp_conversations')
-    .update({ bot_active: true })
+    .update({ bot_active: true, followup_count: 2 })
     .eq('id', conversationId)
 
   console.log(`[ProactiveQueue] ✅ ${item.nombre ?? item.phone}`)
