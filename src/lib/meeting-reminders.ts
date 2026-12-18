@@ -2,6 +2,7 @@ import { sendGmail } from '@/lib/google-gmail'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { notifyAll } from '@/lib/push-notify'
+import { TEAM_ALERT_EMAILS, TEAM_ALERT_WHATSAPP, sendTeamWhatsApp } from '@/lib/team-alerts'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -20,8 +21,6 @@ function formatDateAR(date: Date): string {
 
 type ReminderKind = '24h' | '2h' | 'team30' | 'team_start'
 
-const TEAM_ALERT_TO = ['walo@globalalora.com', 'somosglobalalora@gmail.com']
-const TEAM_ALERT_WHATSAPP = ['5493512112723'] // Walo
 
 async function reminderAlreadySent(admin: AdminClient, leadId: string, tipo: ReminderKind): Promise<boolean> {
   const { data } = await admin
@@ -168,19 +167,6 @@ async function send2hReminder(admin: AdminClient, lead: ReminderLead, meetingDat
   await logReminder(admin, lead.id, '2h')
 }
 
-async function sendTeamWhatsApp(admin: AdminClient, phone: string, body: string): Promise<void> {
-  const { data: existing } = await admin.from('whatsapp_conversations').select('id').eq('phone_number', phone).maybeSingle()
-  let conversationId = (existing?.id ?? null) as string | null
-  if (!conversationId) {
-    const { data: newId } = await admin.rpc('upsert_wa_conversation', { p_phone: phone, p_lead_id: null, p_last_text: body.slice(0, 100) })
-    conversationId = (newId ?? null) as string | null
-  }
-  if (!conversationId) return
-  // Internal chat: Lidia must never answer a team member's replies.
-  await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
-  await sendOutboundWhatsAppMessage(admin, { conversationId, leadId: null, phone, body })
-}
-
 // The lead reminders don't help if nobody on the team shows up: this one goes to the team itself.
 async function sendTeamAlert(admin: AdminClient, lead: ReminderLead, meetingDate: Date, kind: 'team30' | 'team_start'): Promise<void> {
   const name      = [lead.nombre, lead.apellido].filter(Boolean).join(' ') || 'un lead'
@@ -200,7 +186,7 @@ async function sendTeamAlert(admin: AdminClient, lead: ReminderLead, meetingDate
       <p style="color:#6b7280;font-size:13px;margin:0">Ficha del lead: https://alora-crm.vercel.app/leads/${lead.id}</p>
     </div>`
 
-  for (const to of TEAM_ALERT_TO) {
+  for (const to of TEAM_ALERT_EMAILS) {
     try { await sendGmail({ from: 'info@globalalora.com', to, subject: title, html }) }
     catch (err) { console.error(`[Reminders] team alert email to ${to} failed:`, err) }
   }

@@ -6,6 +6,8 @@ import { getAvailableSlotsByDay, formatSlotAR, createCalendarEvent } from '@/lib
 import { sendGmail } from '@/lib/google-gmail'
 import { notifyAll } from '@/lib/push-notify'
 import { recordReunionInstance } from '@/lib/reuniones'
+import { generateLeadContextReply } from '@/lib/whatsapp-lead-reply'
+import { alertTeam } from '@/lib/team-alerts'
 
 // Fast model for simple extraction tasks (name, portfolio match)
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_LEAD_EXTRACT_MODEL || 'claude-haiku-4-5-20251001'
@@ -2212,10 +2214,54 @@ async function handleBookingConfirmation(
   await bookConfirmedSlot(admin, { leadId, conversationId, phone, slot: new Date(selectedISO), lang })
 }
 
+// Leads that already had a meeting and/or a proposal: Lidia answers from their real history, not the FAQ list.
+const WARM_LEAD_STAGES = new Set([
+  'propuesta_en_armado', 'propuesta_enviada', 'reunion_realizada', 'follow_up', 'no_asistio_a_reunion__follow_up', 'ghosting',
+])
+
+async function handleWarmLeadMessage(
+  admin: AdminClient,
+  { leadId, conversationId, phone, text, lang }: { leadId: string; conversationId: string; phone: string; text: string; lang: Lang },
+): Promise<boolean> {
+  const reply = await generateLeadContextReply(admin, { leadId, conversationId, lang })
+  if (!reply) return false
+
+  const body = reply.message
+  const send = () => sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body })
+
+  if (reply.action === 'reply_and_offer_slots') {
+    await startBookingFlow(admin, { leadId, conversationId, phone }, 0, `${body}\n\n`, lang)
+  } else {
+    await send()
+    if (reply.action === 'escalate' || reply.action === 'close') {
+      await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+    }
+  }
+
+  if (reply.action === 'escalate' || reply.action === 'close') {
+    const { data: li } = await admin.from('leads').select('nombre, apellido, empresa').eq('id', leadId).maybeSingle()
+    const name = [li?.nombre, li?.apellido].filter(Boolean).join(' ') || `+${phone}`
+    const label = li?.empresa ? `${name} (${li.empresa})` : name
+    await alertTeam(admin, {
+      title: reply.action === 'escalate' ? `🙋 ${label} necesita atención humana` : `👋 ${label} dijo que no avanza`,
+      lines: [reply.summary, `Último mensaje: «${text.replace(/\s+/g, ' ').slice(0, 200)}»`, 'Lidia quedó pausada en este chat.'],
+      path: `/leads/${leadId}`,
+    })
+  }
+
+  await admin.from('activities').insert({
+    lead_id: leadId, user_id: null, tipo: 'nota',
+    descripcion: `[Lidia] ${reply.summary || reply.message.slice(0, 200)}`,
+    metadata: { source: 'lead-context-reply', action: reply.action, lead_text: text.slice(0, 300) },
+  })
+  return true
+}
+
 /**
  * Post-qualifying: Lidia only answers from the team's fixed FAQ list.
  * Detects rescheduling intent and restarts the booking flow.
  * Escalates to a human only when explicitly requested.
+ * Leads with a past meeting/proposal go through handleWarmLeadMessage first.
  */
 async function handleFaqPhase(
   admin: AdminClient,
@@ -2237,6 +2283,10 @@ async function handleFaqPhase(
   if (alreadyBooked) {
     await handlePostBookingMessage(admin, { leadId, conversationId, phone, text: t, lang })
     return
+  }
+
+  if (t && WARM_LEAD_STAGES.has(leadStageCheck?.estado_pipeline ?? '')) {
+    if (await handleWarmLeadMessage(admin, { leadId, conversationId, phone, text: t, lang })) return
   }
 
   // Disengagement check — same as in qualifying and booking phases

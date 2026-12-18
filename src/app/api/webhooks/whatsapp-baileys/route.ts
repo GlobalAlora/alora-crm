@@ -5,6 +5,9 @@ import { recordNativeOutboundWhatsAppMessage } from '@/lib/whatsapp-native-outbo
 import { sendWhatsAppDisconnectedAlert } from '@/lib/whatsapp-alerts'
 import { transcribeAudio } from '@/lib/transcribe-audio'
 
+// The bot runs inline (lead enrichment + AI reply + calendar lookup) — give it room.
+export const maxDuration = 60
+
 // ── POST /api/webhooks/whatsapp-baileys ────────────────────────────────────────
 // Called by the Baileys worker (a separate always-on Node process) for every
 // inbound WhatsApp message it receives, and whenever it resolves a contact's
