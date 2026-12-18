@@ -37,9 +37,15 @@ export async function reactivationSkipReason(admin: AdminClient, leadId: string)
  * history; the system appends the calendar slots after it. Returns null if it can't produce a
  * safe message (the caller must then NOT send a generic one).
  */
+/**
+ * reactivation: lead que ya tuvo reunión y/o propuesta y se enfrió.
+ * nurture: lead entrante que le escribió a Alora, charló con Lidia y dejó de contestar (nunca se reunió).
+ */
+export type OutreachMode = 'reactivation' | 'nurture'
+
 export async function generateReactivationMessage(
   admin: AdminClient,
-  { leadId, touch }: { leadId: string; touch: number },
+  { leadId, touch, mode = 'reactivation' }: { leadId: string; touch: number; mode?: OutreachMode },
 ): Promise<string | null> {
   const apiKey = process.env.ANTHROPIC_API_KEY
   if (!apiKey) return null
@@ -48,7 +54,7 @@ export async function generateReactivationMessage(
   const loaded = await loadLeadContext(admin, leadId, null, { includeMoney: false })
   if (!loaded) return null
 
-  const system =
+  const system = mode === 'nurture' ? nurturePrompt(loaded.firstName, touch) :
     'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el mensaje con el que RETOMÁS el contacto con un lead que se enfrió ' +
     '(tuvo reunión y/o propuesta hace tiempo y dejó de responder). Objetivo único: que acepte una llamada de 30 minutos con Walo.\n\n' +
     'REGLAS:\n' +
@@ -73,7 +79,7 @@ export async function generateReactivationMessage(
       system,
       messages: [{
         role: 'user',
-        content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCHAT RECIENTE\n${loaded.chat || '(sin mensajes)'}\n\nEscribí el mensaje de reactivación (intento ${touch}).`,
+        content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCHAT RECIENTE\n${loaded.chat || '(sin mensajes)'}\n\nEscribí el mensaje para retomar el contacto (intento ${touch}).`,
       }],
     })
     const text = response.content.find(b => b.type === 'text')?.text?.trim().replace(/^["“]|["”]$/g, '').trim()
@@ -87,6 +93,26 @@ export async function generateReactivationMessage(
     console.error('[Reactivation] generation failed:', err)
     return null
   }
+}
+
+function nurturePrompt(firstName: string | null, touch: number): string {
+  return (
+    'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el mensaje con el que RETOMÁS la conversación con una persona ' +
+    'que le escribió a Alora consultando por un servicio, charló un poco con vos y dejó de contestar (todavía NO tuvo ninguna reunión con nosotros). ' +
+    'Objetivo único: que acepte una llamada de 30 minutos, sin compromiso, con Walo.\n\n' +
+    'REGLAS:\n' +
+    '- Español rioplatense (vos). Cálido, humano, nada de tono de campaña. Máximo 1 emoji.\n' +
+    `- ${firstName ? `Empezá saludando a ${firstName} por su nombre` : 'Saludá sin inventar el nombre'}. Ya hablaron antes: no te presentes de nuevo ni digas "vi que quedamos en contacto".\n` +
+    '- Mencioná algo CONCRETO de lo que pidió o contó (su negocio, el tipo de proyecto), tomado del contexto o del chat. Si no hay nada concreto, no inventes: hablá en general de su consulta.\n' +
+    '- Motivo honesto para escribir: retomar lo que quedó pendiente de su consulta. NO inventes novedades, promociones, plazos ni urgencias, ni afirmes cosas que no estén en el contexto.\n' +
+    '- Sin culpar ni presionar por el silencio. Dejá claro que es una charla corta, sin compromiso, para resolver sus dudas y ver si tiene sentido.\n' +
+    '- PROHIBIDO mencionar precios, montos, porcentajes o condiciones comerciales.\n' +
+    '- No escribas horarios ni "respondé con un número": el sistema los agrega justo después de tu texto. Cerrá avisando que le dejás algunos horarios abajo.\n' +
+    (touch >= 2
+      ? '- Este es el SEGUNDO intento: ya le escribiste hace unos días y no contestó. Sé más breve (1-2 oraciones), cambiá el ángulo (por ejemplo: aunque todavía no tenga todo definido, sirve para ordenar la idea) y no repitas el mensaje anterior ni digas "te escribo por última vez".\n'
+      : '- Este es el PRIMER intento: 2 a 3 oraciones.\n') +
+    '- Devolvé SOLO el texto del mensaje, sin comillas ni explicaciones.'
+  )
 }
 
 export interface EnqueueResult {
@@ -103,15 +129,18 @@ export interface EnqueueResult {
  * the proactive-queue cron sends them (a few per day) and the generated text stays visible
  * in wa_outreach_queue until then, so it can be reviewed or deleted first.
  */
-export async function enqueueReactivation(admin: AdminClient, leadIds: string[], priority = 2): Promise<EnqueueResult[]> {
+export async function enqueueReactivation(
+  admin: AdminClient, leadIds: string[], priority = 2, mode: OutreachMode = 'reactivation',
+): Promise<EnqueueResult[]> {
   const results: EnqueueResult[] = []
 
   for (const leadId of leadIds) {
     const skip = await reactivationSkipReason(admin, leadId)
     if (skip) { results.push({ lead_id: leadId, status: 'skipped', reason: skip }); continue }
 
+    // One outreach cycle per lead, whichever mode started it.
     const { data: already } = await admin
-      .from('wa_outreach_queue').select('id').eq('lead_id', leadId).eq('kind', 'reactivation').limit(1).maybeSingle()
+      .from('wa_outreach_queue').select('id').eq('lead_id', leadId).in('kind', ['reactivation', 'nurture']).limit(1).maybeSingle()
     if (already) { results.push({ lead_id: leadId, status: 'skipped', reason: 'ya está en la cola de reactivación' }); continue }
 
     const [{ data: lead }, { data: conv }] = await Promise.all([
@@ -124,11 +153,11 @@ export async function enqueueReactivation(admin: AdminClient, leadIds: string[],
     const nombre = [lead?.nombre, lead?.apellido].filter(Boolean).join(' ') + (lead?.empresa ? ` — ${lead.empresa}` : '')
     if (!phone) { results.push({ lead_id: leadId, status: 'skipped', reason: 'sin teléfono', nombre }); continue }
 
-    const message = await generateReactivationMessage(admin, { leadId, touch: 1 })
+    const message = await generateReactivationMessage(admin, { leadId, touch: 1, mode })
     if (!message) { results.push({ lead_id: leadId, status: 'skipped', reason: 'no se pudo generar un mensaje seguro', nombre, phone }); continue }
 
     const { error } = await admin.from('wa_outreach_queue').insert({
-      lead_id: leadId, phone, nombre: nombre || null, message, priority, kind: 'reactivation', touch: 1,
+      lead_id: leadId, phone, nombre: nombre || null, message, priority, kind: mode, touch: 1,
     })
     if (error) { results.push({ lead_id: leadId, status: 'skipped', reason: error.message, nombre, phone }); continue }
     results.push({ lead_id: leadId, status: 'queued', nombre, phone, message })

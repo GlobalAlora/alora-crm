@@ -4,10 +4,12 @@ import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
+import { nurtureSkipReason } from '@/lib/whatsapp-nurture'
 import {
   generateReactivationMessage,
   reactivationSkipReason,
   REACTIVATION_NUDGE_DAYS,
+  type OutreachMode,
 } from '@/lib/whatsapp-reactivation'
 
 type AdminClient = ReturnType<typeof createAdminClient>
@@ -32,7 +34,7 @@ export async function GET(req: NextRequest) {
   for (let attempt = 0; attempt < 8; attempt++) {
     const { data: item, error: queueError } = await admin
       .from('wa_outreach_queue')
-      .select('id, phone, message, lead_id, nombre, touch, priority, created_at')
+      .select('id, phone, message, lead_id, nombre, touch, priority, created_at, kind')
       .eq('status', 'pending')
       .lte('not_before', new Date().toISOString())
       .order('priority', { ascending: true })
@@ -70,7 +72,7 @@ export async function GET(req: NextRequest) {
 
 type QueueItem = {
   id: string; phone: string; message: string | null; lead_id: string | null
-  nombre: string | null; touch: number; priority: number; created_at: string
+  nombre: string | null; touch: number; priority: number; created_at: string; kind: string | null
 }
 type Outcome = { type: 'sent' } | { type: 'skipped'; reason: string } | { type: 'failed'; reason: string }
 
@@ -89,6 +91,10 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   if (item.lead_id) {
     const reason = await reactivationSkipReason(admin, item.lead_id)
     if (reason) return markSkipped(admin, item.id, reason)
+    if (item.kind === 'nurture') {
+      const nurtureReason = await nurtureSkipReason(admin, item.lead_id)
+      if (nurtureReason) return markSkipped(admin, item.id, nurtureReason)
+    }
   }
 
   // ── Conversation ──────────────────────────────────────────────────────────────────────────────
@@ -124,8 +130,9 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   }
 
   // ── Message ───────────────────────────────────────────────────────────────────────────────────
+  const mode: OutreachMode = item.kind === 'nurture' ? 'nurture' : 'reactivation'
   let body = item.message
-  if (!body && item.lead_id) body = await generateReactivationMessage(admin, { leadId: item.lead_id, touch: item.touch })
+  if (!body && item.lead_id) body = await generateReactivationMessage(admin, { leadId: item.lead_id, touch: item.touch, mode })
   if (!body) return markFailed(admin, item.id, 'No se pudo generar un mensaje seguro (no se envía uno genérico)')
 
   const lang = existingConv?.bot_language === 'en' ? 'en' : 'es'
@@ -156,16 +163,16 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   if (item.lead_id) {
     await admin.from('activities').insert({
       lead_id: item.lead_id, user_id: null, tipo: 'nota',
-      descripcion: `[Lidia] Reactivación (intento ${item.touch}) enviada: «${body.replace(/\s+/g, ' ').slice(0, 220)}»`,
-      metadata: { source: 'reactivation', touch: item.touch },
+      descripcion: `[Lidia] ${mode === 'nurture' ? 'Seguimiento de lead que se enfrió' : 'Reactivación'} (intento ${item.touch}) enviado: «${body.replace(/\s+/g, ' ').slice(0, 220)}»`,
+      metadata: { source: mode, touch: item.touch },
     })
 
     if (item.touch === 1) {
       const { data: nextTouch } = await admin
-        .from('wa_outreach_queue').select('id').eq('lead_id', item.lead_id).eq('kind', 'reactivation').eq('touch', 2).limit(1).maybeSingle()
+        .from('wa_outreach_queue').select('id').eq('lead_id', item.lead_id).eq('kind', mode).eq('touch', 2).limit(1).maybeSingle()
       if (!nextTouch) {
         await admin.from('wa_outreach_queue').insert({
-          lead_id: item.lead_id, phone: item.phone, nombre: item.nombre, priority: item.priority, kind: 'reactivation',
+          lead_id: item.lead_id, phone: item.phone, nombre: item.nombre, priority: item.priority, kind: mode,
           touch: 2, message: null, not_before: new Date(Date.now() + REACTIVATION_NUDGE_DAYS * 86_400_000).toISOString(),
         })
       }
