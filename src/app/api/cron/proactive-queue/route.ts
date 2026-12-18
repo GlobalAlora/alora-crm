@@ -1,78 +1,166 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
+import { startBookingFlow } from '@/lib/whatsapp-bot'
+import { getAvailableSlotsByDay } from '@/lib/google-calendar'
+import {
+  generateReactivationMessage,
+  reactivationSkipReason,
+  REACTIVATION_NUDGE_DAYS,
+} from '@/lib/whatsapp-reactivation'
+
+type AdminClient = ReturnType<typeof createAdminClient>
 
 // GET /api/cron/proactive-queue
-// Triggered 5×/day by Vercel Cron (every 45 min from 09:00 to 12:00 ART).
-// Sends the next pending message from wa_outreach_queue.
+// Vercel Cron, weekdays 09:00–12:00 ART every 45 min (see vercel.json) → at most 5 messages/day,
+// paced so the WhatsApp number doesn't get flagged. Each run sends ONE message from wa_outreach_queue.
+//
+// Reactivation mode: touch 1 is written (and reviewable) when enqueued; touch 2 is scheduled
+// REACTIVATION_NUDGE_DAYS after touch 1 is sent and generated at send time. Every message ends with
+// calendar slots, so the lead can book the call with Walo by answering with a number.
 export async function GET(req: NextRequest) {
   const secret = process.env.CRON_SECRET
-  if (secret) {
-    if (req.headers.get('authorization') !== `Bearer ${secret}`) {
-      return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
-    }
+  if (secret && req.headers.get('authorization') !== `Bearer ${secret}`) {
+    return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
   }
 
   const admin = createAdminClient()
+  const skipped: string[] = []
 
-  // Pick the highest-priority pending message (priority ASC, then oldest first)
-  const { data: item } = await admin
-    .from('wa_outreach_queue')
-    .select('id, phone, message, lead_id, nombre')
-    .eq('status', 'pending')
-    .order('priority', { ascending: true })
-    .order('created_at',  { ascending: true })
-    .limit(1)
-    .maybeSingle()
+  // A skipped item must not burn the slot: keep looking (bounded) until one is actually sent.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const { data: item } = await admin
+      .from('wa_outreach_queue')
+      .select('id, phone, message, lead_id, nombre, touch, priority, created_at')
+      .eq('status', 'pending')
+      .lte('not_before', new Date().toISOString())
+      .order('priority', { ascending: true })
+      .order('touch', { ascending: false }) // nudges to people we already wrote go before new outreach
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle()
 
-  if (!item) {
-    return NextResponse.json({ status: 'ok', message: 'Cola vacía' })
+    if (!item) {
+      return NextResponse.json({ status: 'ok', message: skipped.length ? 'Cola sin envíos posibles' : 'Cola vacía', skipped })
+    }
+
+    const outcome = await processItem(admin, item)
+    if (outcome.type === 'sent') {
+      return NextResponse.json({ status: 'ok', sent_to: item.nombre, phone: item.phone, touch: item.touch, skipped })
+    }
+    if (outcome.type === 'failed') {
+      return NextResponse.json({ error: outcome.reason, skipped }, { status: 502 })
+    }
+    skipped.push(`${item.nombre ?? item.phone}: ${outcome.reason}`)
   }
 
-  // Resolve or create conversation
+  return NextResponse.json({ status: 'ok', message: 'Se saltearon varios items', skipped })
+}
+
+type QueueItem = {
+  id: string; phone: string; message: string | null; lead_id: string | null
+  nombre: string | null; touch: number; priority: number; created_at: string
+}
+type Outcome = { type: 'sent' } | { type: 'skipped'; reason: string } | { type: 'failed'; reason: string }
+
+async function markSkipped(admin: AdminClient, id: string, reason: string): Promise<Outcome> {
+  await admin.from('wa_outreach_queue').update({ status: 'skipped', error_msg: reason }).eq('id', id)
+  return { type: 'skipped', reason }
+}
+
+async function markFailed(admin: AdminClient, id: string, reason: string): Promise<Outcome> {
+  await admin.from('wa_outreach_queue').update({ status: 'failed', error_msg: reason }).eq('id', id)
+  return { type: 'failed', reason }
+}
+
+async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome> {
+  // ── Is this lead still a valid target? ────────────────────────────────────────────────────────
+  if (item.lead_id) {
+    const reason = await reactivationSkipReason(admin, item.lead_id)
+    if (reason) return markSkipped(admin, item.id, reason)
+  }
+
+  // ── Conversation ──────────────────────────────────────────────────────────────────────────────
   const { data: existingConv } = await admin
     .from('whatsapp_conversations')
-    .select('id')
+    .select('id, bot_active, bot_language, last_message_direction, last_message_at')
     .eq('phone_number', item.phone)
     .maybeSingle()
 
-  let conversationId = existingConv?.id as string | null
-
+  let conversationId = (existingConv?.id ?? null) as string | null
   if (!conversationId) {
     const { data: newId } = await admin.rpc('upsert_wa_conversation', {
-      p_phone:     item.phone,
-      p_lead_id:   item.lead_id ?? null,
-      p_last_text: item.message.slice(0, 100),
+      p_phone: item.phone, p_lead_id: item.lead_id ?? null, p_last_text: (item.message ?? 'Reactivación').slice(0, 100),
     })
-    conversationId = newId as string | null
+    conversationId = (newId ?? null) as string | null
+  }
+  if (!conversationId) return markFailed(admin, item.id, 'No se pudo crear la conversación')
+
+  if (existingConv) {
+    // The lead wrote recently and nobody answered: a person should handle that, not an automated nudge.
+    const wroteRecently = existingConv.last_message_direction === 'inbound'
+      && Date.now() - new Date(existingConv.last_message_at).getTime() < 48 * 3_600_000
+    if (wroteRecently) return markSkipped(admin, item.id, 'el lead escribió hace menos de 48 h y está sin responder')
+
+    if (item.touch >= 2) {
+      // Nudge only if the lead stayed silent since touch 1 and Lidia is still the one handling the chat.
+      const { count: replied } = await admin
+        .from('wa_messages').select('id', { count: 'exact', head: true })
+        .eq('conversation_id', conversationId).eq('direction', 'inbound').gt('created_at', item.created_at)
+      if (replied && replied > 0) return markSkipped(admin, item.id, 'el lead ya respondió')
+      if (existingConv.bot_active === false) return markSkipped(admin, item.id, 'Lidia está pausada en este chat (lo atiende una persona)')
+    }
   }
 
-  if (!conversationId) {
-    await admin.from('wa_outreach_queue').update({ status: 'failed', error_msg: 'No se pudo crear conversación' }).eq('id', item.id)
-    return NextResponse.json({ error: 'Sin conversación' }, { status: 500 })
-  }
+  // ── Message ───────────────────────────────────────────────────────────────────────────────────
+  let body = item.message
+  if (!body && item.lead_id) body = await generateReactivationMessage(admin, { leadId: item.lead_id, touch: item.touch })
+  if (!body) return markFailed(admin, item.id, 'No se pudo generar un mensaje seguro (no se envía uno genérico)')
 
-  const sent = await sendOutboundWhatsAppMessage(admin, {
-    conversationId,
-    leadId:  item.lead_id ?? null,
-    phone:   item.phone,
-    body:    item.message,
-    agentId: null, // mensaje de Lidia (bot)
-  })
+  const lang = existingConv?.bot_language === 'en' ? 'en' : 'es'
 
-  if (!sent) {
-    await admin.from('wa_outreach_queue').update({ status: 'failed', error_msg: 'sendOutboundWhatsAppMessage devolvió null' }).eq('id', item.id)
-    return NextResponse.json({ error: 'Error al enviar' }, { status: 502 })
-  }
-
-  await admin.from('wa_outreach_queue').update({ status: 'sent', sent_at: new Date().toISOString() }).eq('id', item.id)
-
-  // followup_count=2 saca la conversación del cron de recordatorios genéricos ("quedamos en contacto..."); Lidia igual responde si contestan
-  await admin
-    .from('whatsapp_conversations')
-    .update({ bot_active: true, followup_count: 2 })
+  // Reset the chat so Lidia owns the reply, and keep the generic reminder cron away (followup_count=2).
+  await admin.from('whatsapp_conversations')
+    .update({ bot_active: true, followup_count: 2, bot_phase: 'faq', bot_next_question: null })
     .eq('id', conversationId)
 
-  console.log(`[ProactiveQueue] ✅ ${item.nombre ?? item.phone}`)
-  return NextResponse.json({ status: 'ok', sent_to: item.nombre, phone: item.phone, message_id: sent.id })
+  // ── Send: message + calendar slots, so answering with a number books the call ────────────────
+  let sentOk = false
+  const hasSlots = item.lead_id ? (await getAvailableSlotsByDay(2, 0)).length > 0 : false
+  if (item.lead_id && hasSlots) {
+    await startBookingFlow(admin, { leadId: item.lead_id, conversationId, phone: item.phone }, 0, `${body}\n\n`, lang)
+    const { data: after } = await admin.from('whatsapp_conversations').select('bot_phase').eq('id', conversationId).single()
+    sentOk = after?.bot_phase === 'booking'
+  } else {
+    // No calendar availability (or no lead): still send the message; Lidia picks it up when they reply.
+    sentOk = !!(await sendOutboundWhatsAppMessage(admin, {
+      conversationId, leadId: item.lead_id ?? null, phone: item.phone, body, agentId: null,
+    }))
+  }
+  if (!sentOk) return markFailed(admin, item.id, 'No se pudo enviar el mensaje')
+
+  await admin.from('wa_outreach_queue').update({ status: 'sent', sent_at: new Date().toISOString(), message: body }).eq('id', item.id)
+
+  // ── Follow-ups ────────────────────────────────────────────────────────────────────────────────
+  if (item.lead_id) {
+    await admin.from('activities').insert({
+      lead_id: item.lead_id, user_id: null, tipo: 'nota',
+      descripcion: `[Lidia] Reactivación (intento ${item.touch}) enviada: «${body.replace(/\s+/g, ' ').slice(0, 220)}»`,
+      metadata: { source: 'reactivation', touch: item.touch },
+    })
+
+    if (item.touch === 1) {
+      const { data: nextTouch } = await admin
+        .from('wa_outreach_queue').select('id').eq('lead_id', item.lead_id).eq('kind', 'reactivation').eq('touch', 2).limit(1).maybeSingle()
+      if (!nextTouch) {
+        await admin.from('wa_outreach_queue').insert({
+          lead_id: item.lead_id, phone: item.phone, nombre: item.nombre, priority: item.priority, kind: 'reactivation',
+          touch: 2, message: null, not_before: new Date(Date.now() + REACTIVATION_NUDGE_DAYS * 86_400_000).toISOString(),
+        })
+      }
+    }
+  }
+
+  console.log(`[ProactiveQueue] ✅ ${item.nombre ?? item.phone} (intento ${item.touch})`)
+  return { type: 'sent' }
 }

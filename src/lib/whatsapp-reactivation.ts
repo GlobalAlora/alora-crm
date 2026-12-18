@@ -1,0 +1,136 @@
+import Anthropic from '@anthropic-ai/sdk'
+import { createAdminClient } from '@/lib/supabase/admin'
+import { normalizePhone } from '@/lib/whatsapp'
+import { isClientLead } from '@/lib/whatsapp-bot'
+import { LEAD_AI_MODEL, loadLeadContext } from '@/lib/whatsapp-lead-reply'
+
+type AdminClient = ReturnType<typeof createAdminClient>
+
+/** Days to wait before the second (and last) reactivation message to a lead who stayed silent. */
+export const REACTIVATION_NUDGE_DAYS = 4
+
+const EXCLUDED_STAGES = new Set(['cliente_ganado', 'cliente_perdido', 'no_cualificado', 'consulta_cliente', 'testing'])
+
+// Anything that reads like a commitment or a price — Lidia must never write these on her own.
+const FORBIDDEN_RE = /(USD|ARS|U\$S|\$\s?\d|\d\s?%|descuento|promo|oferta|gratis|bonific|sin cargo)/i
+
+/**
+ * Why a lead must NOT receive a reactivation message right now, or null if it's fine.
+ * Checked when enqueueing and again at send time (things change in 4 days).
+ */
+export async function reactivationSkipReason(admin: AdminClient, leadId: string): Promise<string | null> {
+  const { data: lead } = await admin
+    .from('leads').select('estado_pipeline, fecha_reunion, deleted_at').eq('id', leadId).maybeSingle()
+  if (!lead || lead.deleted_at) return 'lead inexistente o eliminado'
+  if (EXCLUDED_STAGES.has(lead.estado_pipeline ?? '')) return `etapa ${lead.estado_pipeline}`
+
+  const todayAR = new Date(Date.now() - 3 * 3_600_000).toISOString().slice(0, 10)
+  if (lead.estado_pipeline === 'reunion_reservada' && lead.fecha_reunion && String(lead.fecha_reunion).slice(0, 10) >= todayAR) {
+    return 'ya tiene una reunión agendada'
+  }
+  if (await isClientLead(admin, leadId)) return 'es cliente'
+  return null
+}
+
+/**
+ * Lidia writes the message that picks a cooled-down lead back up. Built from the lead's real
+ * history; the system appends the calendar slots after it. Returns null if it can't produce a
+ * safe message (the caller must then NOT send a generic one).
+ */
+export async function generateReactivationMessage(
+  admin: AdminClient,
+  { leadId, touch }: { leadId: string; touch: number },
+): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY
+  if (!apiKey) return null
+
+  // Amounts are left out of the context on purpose: the opening message must not mention prices.
+  const loaded = await loadLeadContext(admin, leadId, null, { includeMoney: false })
+  if (!loaded) return null
+
+  const system =
+    'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el mensaje con el que RETOMÁS el contacto con un lead que se enfrió ' +
+    '(tuvo reunión y/o propuesta hace tiempo y dejó de responder). Objetivo único: que acepte una llamada de 30 minutos con Walo.\n\n' +
+    'REGLAS:\n' +
+    '- Español rioplatense (vos). Cálido, humano, nada de tono de campaña. Máximo 1 emoji.\n' +
+    `- ${loaded.firstName ? `Empezá saludando a ${loaded.firstName} por su nombre` : 'Saludá sin inventar el nombre'} y presentate como Lidia de Alora solo si no hay mensajes tuyos previos en el chat.\n` +
+    '- Mencioná algo CONCRETO de su caso, tomado del contexto (el proyecto, lo que pidió, lo último que hablaron). Si el contexto no da nada concreto, no inventes: hablá en general.\n' +
+    '- Reconocé el tiempo que pasó sin culpar ni presionar. Motivo honesto para escribir: cierre de año / planificar el próximo período. NO inventes novedades, promociones, descuentos, plazos ni urgencias.\n' +
+    '- PROHIBIDO mencionar precios, montos, porcentajes o condiciones comerciales.\n' +
+    '- No escribas horarios ni "respondé con un número": el sistema los agrega justo después de tu texto. Cerrá invitando a ver la propuesta/el proyecto en una llamada corta con Walo y avisando que le dejás algunos horarios abajo.\n' +
+    (touch >= 2
+      ? '- Este es el SEGUNDO intento: ya le escribiste hace unos días y no contestó. Sé más breve (1-2 oraciones) y cambiá el ángulo: ofrecé flexibilidad, que se puede empezar por una primera etapa más acotada o ajustar el alcance, y que eso lo ven juntos con Walo. No repitas el mensaje anterior ni digas "te escribo por última vez".\n'
+      : '- Este es el PRIMER intento: 3 a 4 oraciones.\n') +
+    '- Devolvé SOLO el texto del mensaje, sin comillas ni explicaciones.'
+
+  try {
+    const client = new Anthropic({ apiKey })
+    const response = await client.messages.create({
+      model: LEAD_AI_MODEL,
+      max_tokens: 400,
+      system,
+      messages: [{
+        role: 'user',
+        content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCHAT RECIENTE\n${loaded.chat || '(sin mensajes)'}\n\nEscribí el mensaje de reactivación (intento ${touch}).`,
+      }],
+    })
+    const text = response.content.find(b => b.type === 'text')?.text?.trim().replace(/^["“]|["”]$/g, '').trim()
+    if (!text || text.length < 40 || text.length > 700) return null
+    if (FORBIDDEN_RE.test(text)) {
+      console.warn('[Reactivation] generated message rejected (commercial terms):', text.slice(0, 120))
+      return null
+    }
+    return text
+  } catch (err) {
+    console.error('[Reactivation] generation failed:', err)
+    return null
+  }
+}
+
+export interface EnqueueResult {
+  lead_id: string
+  status: 'queued' | 'skipped'
+  reason?: string
+  nombre?: string
+  phone?: string
+  message?: string
+}
+
+/**
+ * Generates touch-1 messages and puts them in the paced outreach queue. Nothing is sent here:
+ * the proactive-queue cron sends them (a few per day) and the generated text stays visible
+ * in wa_outreach_queue until then, so it can be reviewed or deleted first.
+ */
+export async function enqueueReactivation(admin: AdminClient, leadIds: string[], priority = 2): Promise<EnqueueResult[]> {
+  const results: EnqueueResult[] = []
+
+  for (const leadId of leadIds) {
+    const skip = await reactivationSkipReason(admin, leadId)
+    if (skip) { results.push({ lead_id: leadId, status: 'skipped', reason: skip }); continue }
+
+    const { data: already } = await admin
+      .from('wa_outreach_queue').select('id').eq('lead_id', leadId).eq('kind', 'reactivation').limit(1).maybeSingle()
+    if (already) { results.push({ lead_id: leadId, status: 'skipped', reason: 'ya está en la cola de reactivación' }); continue }
+
+    const [{ data: lead }, { data: conv }] = await Promise.all([
+      admin.from('leads').select('nombre, apellido, empresa, telefono').eq('id', leadId).maybeSingle(),
+      admin.from('whatsapp_conversations').select('phone_number').eq('lead_id', leadId)
+        .order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    ])
+    const rawPhone = conv?.phone_number ?? lead?.telefono ?? null
+    const phone = rawPhone ? normalizePhone(rawPhone) : null
+    const nombre = [lead?.nombre, lead?.apellido].filter(Boolean).join(' ') + (lead?.empresa ? ` — ${lead.empresa}` : '')
+    if (!phone) { results.push({ lead_id: leadId, status: 'skipped', reason: 'sin teléfono', nombre }); continue }
+
+    const message = await generateReactivationMessage(admin, { leadId, touch: 1 })
+    if (!message) { results.push({ lead_id: leadId, status: 'skipped', reason: 'no se pudo generar un mensaje seguro', nombre, phone }); continue }
+
+    const { error } = await admin.from('wa_outreach_queue').insert({
+      lead_id: leadId, phone, nombre: nombre || null, message, priority, kind: 'reactivation', touch: 1,
+    })
+    if (error) { results.push({ lead_id: leadId, status: 'skipped', reason: error.message, nombre, phone }); continue }
+    results.push({ lead_id: leadId, status: 'queued', nombre, phone, message })
+  }
+
+  return results
+}

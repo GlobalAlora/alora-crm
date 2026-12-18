@@ -4,7 +4,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 type AdminClient = ReturnType<typeof createAdminClient>
 
 // Most critical business moment: a warm lead answering. Same model as the qualifying flow.
-const MODEL = process.env.ANTHROPIC_QUALIFYING_MODEL || 'claude-sonnet-5'
+export const LEAD_AI_MODEL = process.env.ANTHROPIC_QUALIFYING_MODEL || 'claude-sonnet-5'
 
 export type LeadReplyAction = 'reply_and_offer_slots' | 'reply_only' | 'escalate' | 'close'
 
@@ -27,18 +27,25 @@ function money(p: { valor_usd: number | null; valor_ars: number | null; moneda: 
 }
 
 /**
- * For leads that already had a meeting and/or a proposal. Reads the lead's real
- * history (proposals, notes, chat) and decides how Lidia answers — instead of a
- * fixed FAQ list. Returns null when the AI is unavailable so the caller can fall back.
+ * Everything Lidia knows about a lead, as plain text for a prompt: pipeline stage, what they
+ * asked for, proposals, team notes and the recent WhatsApp chat. Shared by the reply and
+ * reactivation generators. conversationId may be omitted — it is looked up by lead.
  */
-export async function generateLeadContextReply(
+export async function loadLeadContext(
   admin: AdminClient,
-  { leadId, conversationId, lang }: { leadId: string; conversationId: string; lang: 'es' | 'en' },
-): Promise<LeadReply | null> {
-  const apiKey = process.env.ANTHROPIC_API_KEY
-  if (!apiKey) return null
+  leadId: string,
+  conversationId?: string | null,
+  { includeMoney = true }: { includeMoney?: boolean } = {},
+): Promise<{ context: string; chat: string; firstName: string | null } | null> {
+  let convId = conversationId ?? null
+  if (!convId) {
+    const { data: conv } = await admin
+      .from('whatsapp_conversations').select('id').eq('lead_id', leadId)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle()
+    convId = conv?.id ?? null
+  }
 
-  const [{ data: lead }, { data: propuestas }, { data: activities }, { data: msgs }] = await Promise.all([
+  const [{ data: lead }, { data: propuestas }, { data: activities }, msgsRes] = await Promise.all([
     admin.from('leads')
       .select('nombre, apellido, empresa, estado_pipeline, servicios_interesados, consulta_detallada, fecha_reunion, reunion_hora')
       .eq('id', leadId).maybeSingle(),
@@ -48,9 +55,10 @@ export async function generateLeadContextReply(
     admin.from('activities')
       .select('tipo, descripcion, created_at')
       .eq('lead_id', leadId).in('tipo', ['nota', 'reunion']).order('created_at', { ascending: false }).limit(8),
-    admin.from('wa_messages')
-      .select('direction, body, created_at')
-      .eq('conversation_id', conversationId).order('created_at', { ascending: false }).limit(14),
+    convId
+      ? admin.from('wa_messages').select('direction, body, created_at')
+          .eq('conversation_id', convId).order('created_at', { ascending: false }).limit(14)
+      : Promise.resolve({ data: [] as { direction: string; body: string | null; created_at: string }[] }),
   ])
 
   if (!lead) return null
@@ -64,17 +72,36 @@ export async function generateLeadContextReply(
     lead.consulta_detallada ? `Qué busca: ${plain(lead.consulta_detallada, 500)}` : null,
     lead.fecha_reunion ? `Última/próxima reunión: ${String(lead.fecha_reunion).slice(0, 10)}${lead.reunion_hora ? ` ${lead.reunion_hora}` : ''}` : 'Reunión: ninguna registrada',
     propuestas?.length
-      ? `Propuestas:\n${propuestas.map(p => `- ${plain(p.descripcion ?? 'Propuesta', 120)} · ${money(p)}${p.tipo_pago ? ` (${p.tipo_pago})` : ''} · estado ${p.estado}${p.fecha_envio ? ` · enviada ${String(p.fecha_envio).slice(0, 10)}` : ''}`).join('\n')}`
+      ? `Propuestas:\n${propuestas.map(p => `- ${plain(p.descripcion ?? 'Propuesta', 120)}${includeMoney ? ` · ${money(p)}${p.tipo_pago ? ` (${p.tipo_pago})` : ''}` : ''} · estado ${p.estado}${p.fecha_envio ? ` · enviada ${String(p.fecha_envio).slice(0, 10)}` : ''}`).join('\n')}`
       : 'Propuestas: ninguna',
     activities?.length
       ? `Notas del equipo (más reciente primero):\n${activities.map(a => `- [${String(a.created_at).slice(0, 10)}] ${plain(a.descripcion ?? '', 300)}`).join('\n')}`
       : null,
   ].filter(Boolean).join('\n')
 
-  const chat = (msgs ?? []).slice().reverse()
+  const chat = (msgsRes.data ?? []).slice().reverse()
     .filter(m => m.body)
-    .map(m => `${m.direction === 'inbound' ? 'Lead' : 'Alora'}: ${m.body!.slice(0, 500)}`)
+    .map(m => `[${String(m.created_at).slice(0, 10)}] ${m.direction === 'inbound' ? 'Lead' : 'Alora'}: ${m.body!.slice(0, 500)}`)
     .join('\n')
+
+  const firstName = lead.nombre && !lead.nombre.startsWith('+') ? lead.nombre.split(' ')[0] : null
+  return { context, chat, firstName }
+}
+
+/**
+ * For leads that already had a meeting and/or a proposal. Reads the lead's real
+ * history (proposals, notes, chat) and decides how Lidia answers — instead of a
+ * fixed FAQ list. Returns null when the AI is unavailable so the caller can fall back.
+ */
+export async function generateLeadContextReply(
+  admin: AdminClient,
+  { leadId, conversationId, lang }: { leadId: string; conversationId: string; lang: 'es' | 'en' },
+): Promise<LeadReply | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY
+  if (!apiKey) return null
+
+  const loaded = await loadLeadContext(admin, leadId, conversationId)
+  if (!loaded) return null
 
   const system =
     'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Hablás con un lead que YA tuvo contacto con el equipo ' +
@@ -93,10 +120,10 @@ export async function generateLeadContextReply(
   try {
     const client = new Anthropic({ apiKey })
     const response = await client.messages.create({
-      model: MODEL,
+      model: LEAD_AI_MODEL,
       max_tokens: 600,
       system,
-      messages: [{ role: 'user', content: `CONTEXTO DEL LEAD\n${context}\n\nCONVERSACIÓN RECIENTE (la última línea es el mensaje a responder)\n${chat}` }],
+      messages: [{ role: 'user', content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCONVERSACIÓN RECIENTE (la última línea es el mensaje a responder)\n${loaded.chat}` }],
       tools: [{
         name: 'responder',
         description: 'Define cómo responde Lidia al lead.',
