@@ -161,8 +161,37 @@ const VALIDATORS: Partial<Record<QuestionField, { isValid: (text: string) => boo
 
 // Detect farewell / disengagement messages so Lidia doesn't keep qualifying
 // someone who is saying goodbye or postponing.
-const DISENGAGEMENT_RE = /\b(postergar|posponer|pausar el proyecto|cancelar|lo dejamos|lo pausamos|no vamos a poder|no podemos continuar|no voy a poder|decidimos no|por el momento no|por ahora no|hasta pronto|hasta luego|gracias por todo|gracias por sus servicios|gracias por la atención|gracias por su atención|gracias a todos|agradecemos tu gestión|agradecemos la gestión|inconveniente económico|inconveniente economico|dificultades económicas|no seguir|no continuar|no tengo nada|no tengo proyecto|era mentira|te mentí|te menti|me equivoqué|me equivoque|era un chiste|era broma|estaba probando|lo dejo|dejalo|no me interesa|no estoy interesado|no estoy interesada|no voy a contratar|no vamos a contratar|chau|adios|adiós|bye|hasta ahí|hasta ahi|ya no preciso|no preciso el|no necesito el servicio|ya no necesito|no requiero|ya no requiero|no voy a necesitar|decidí no|decidi no|no voy a seguir|no vamos a seguir|no hace falta|no lo necesito|no nos interesa)\b/i
-const DISENGAGEMENT_RE_EN = /\b(postpone|putting on hold|pause the project|cancel|hold off|not moving forward|not going to proceed|decided not to|not for now|not at this time|goodbye|bye for now|thanks for everything|financial difficulties|budget issues|can't continue|won't be able to|no longer interested|leaving it|dropping it|not interested|not going to hire|going with someone else)\b/i
+const DISENGAGEMENT_RE = /\b(en pausa|est[aá] pausad[oa]|stand ?by|frenad[oa]|frenamos|postergar|posponer|pausar el proyecto|cancelar|lo dejamos|lo pausamos|no vamos a poder|no podemos continuar|no voy a poder|decidimos no|por el momento no|por ahora no|hasta pronto|hasta luego|gracias por todo|gracias por sus servicios|gracias por la atención|gracias por su atención|gracias a todos|agradecemos tu gestión|agradecemos la gestión|inconveniente económico|inconveniente economico|dificultades económicas|no seguir|no continuar|no tengo nada|no tengo proyecto|era mentira|te mentí|te menti|me equivoqué|me equivoque|era un chiste|era broma|estaba probando|lo dejo|dejalo|no me interesa|no estoy interesado|no estoy interesada|no voy a contratar|no vamos a contratar|chau|adios|adiós|bye|hasta ahí|hasta ahi|ya no preciso|no preciso el|no necesito el servicio|ya no necesito|no requiero|ya no requiero|no voy a necesitar|decidí no|decidi no|no voy a seguir|no vamos a seguir|no hace falta|no lo necesito|no nos interesa)\b/i
+/**
+ * The lead said goodbye / postponed / paused: Lidia already answered warmly, now stop chatting, drop any
+ * pending slot offer, leave a note and — for leads that had progressed — tell the team, so a person
+ * decides whether to follow up. (Silent pauses are how a "proyecto en pausa" went unnoticed.)
+ */
+async function pauseAfterDisengagement(
+  admin: AdminClient,
+  { leadId, conversationId, phone, text }: { leadId: string; conversationId: string; phone: string; text: string },
+): Promise<void> {
+  await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+  await admin.from('whatsapp_conversations').update({ bot_phase: 'faq', bot_next_question: null })
+    .eq('id', conversationId).eq('bot_phase', 'booking')
+
+  const { data: lead } = await admin.from('leads').select('nombre, apellido, empresa, estado_pipeline').eq('id', leadId).maybeSingle()
+  const clean = text.replace(/\s+/g, ' ').slice(0, 200)
+  await admin.from('activities').insert({
+    lead_id: leadId, user_id: null, tipo: 'nota',
+    descripcion: `[Lidia] El lead indicó que no avanza por ahora: «${clean}». Lidia se despidió y quedó pausada en el chat.`,
+  })
+
+  if (['lead_entrante', 'testing', 'basura', 'no_cualificado'].includes(lead?.estado_pipeline ?? '')) return
+  const who = [lead?.nombre, lead?.apellido].filter(Boolean).join(' ') || `+${phone}`
+  await alertTeam(admin, {
+    title: `⏸️ ${who}${lead?.empresa ? ` (${lead.empresa})` : ''} dijo que no sigue por ahora`,
+    lines: [`«${clean}»`, 'Lidia se despidió y quedó pausada en ese chat. Si querés retomarlo, escribile vos o ajustá la etapa en el CRM.'],
+    path: `/leads/${leadId}`,
+  })
+}
+
+const DISENGAGEMENT_RE_EN =/\b(postpone|putting on hold|pause the project|cancel|hold off|not moving forward|not going to proceed|decided not to|not for now|not at this time|goodbye|bye for now|thanks for everything|financial difficulties|budget issues|can't continue|won't be able to|no longer interested|leaving it|dropping it|not interested|not going to hire|going with someone else)\b/i
 
 // Detect job seekers so Lidia doesn't treat them as potential clients.
 const JOB_INQUIRY_RE = /\b(postulac[ií]|postularme|postularse|recibir\s+postulaciones?|abiertos?\s+(a\s+)?incorporar|incorporar(se|nos|me)|unirme\s+al\s+(equipo|team)|sumarme\s+al\s+(equipo|team)|formar\s+parte\s+(del\s+equipo|de\s+alora|de\s+su\s+equipo)|curr[ií]culum\s+vitae|\bcurr[ií]culum\b|vacante|oferta\s+laboral|busco\s+(trabajo|empleo)|en\s+búsqueda\s+(activa\s+)?(de\s+)?(trabajo|empleo)|looking\s+for\s+(a\s+)?job|looking\s+for\s+work|join\s+(your\s+)?(team|company)|aplicar\s+(al?\s+)?(puesto|posici[oó]n|cargo)|collaborate\s+with\s+(your\s+)?(agency|team|company)|collabrate\s+with|freelance\s+(developer|designer|expert)|wordpress\s+expert|looking\s+for\s+(freelance\s+)?(work|opportunity|opportunities)|partnership\s+opportunity)\b/i
@@ -909,7 +938,7 @@ async function advanceQualifyingBot(
         ? "Understood, no problem! Sorry we couldn't help right now. Whenever you're ready to pick things back up, just write to us — we'll be here 💛 Best of luck!"
         : '¡Entendido, sin problema! Lamentamos no poder ayudarte por ahora. Cuando estés listo/a para retomar, escribinos tranquilo — acá vamos a estar 💛 ¡Mucho ánimo!',
     })
-    await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+    await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: trimmed })
     return
   }
 
@@ -1503,7 +1532,7 @@ async function handleBookingPhase(
         ? "Understood, no problem! Sorry we couldn't help right now. Whenever you're ready to pick things back up, just write to us — we'll be here 💛 Best of luck!"
         : '¡Entendido, sin problema! Lamentamos no poder ayudarte por ahora. Cuando estés listo/a para retomar, escribinos tranquilo — acá vamos a estar 💛 ¡Mucho ánimo!',
     })
-    await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+    await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: trimmedEarly })
     return
   }
 
@@ -1751,8 +1780,11 @@ async function handleBookingPhase(
         ? 'Just reply with the number of the time that works best for you 😊 (or write *others* to see different options)'
         : 'Respondé con el número del horario que más te quede bien 😊 (o escribí *otros* para ver opciones diferentes)'
 
+      // A short unclear reply ("ok", "hola") gets the plain nudge; anything that reads like a real sentence
+      // is answered from the conversation — never a canned "elegí un número" to someone who said
+      // their project is on hold.
       let body = fallbackNudge
-      if (attempt > 0) {
+      if (attempt > 0 || trimmed.split(/\s+/).filter(Boolean).length >= 3) {
         const aiReply = await answerQuestionWhileBrowsingSlots(admin, { conversationId, lang })
         if (aiReply.quiere_parar) {
           // Soft "not right now" — leave bot_active alone (don't pause) so the
@@ -2119,7 +2151,7 @@ async function handleBookingConfirmation(
         ? "Understood, no worries! Whenever you want to pick it back up, just write to us 💛"
         : '¡Entendido, sin problema! Cuando quieras retomar, escribime tranquilo 💛',
     })
-    await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+    await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: trimmed })
     return
   }
 
@@ -2299,7 +2331,7 @@ async function handleFaqPhase(
         ? "Understood, no problem! Sorry we couldn't help right now. Whenever you're ready to pick things back up, just write to us — we'll be here 💛 Best of luck!"
         : '¡Entendido, sin problema! Lamentamos no poder ayudarte por ahora. Cuando quieras retomar, escribinos tranquilo — acá vamos a estar 💛 ¡Mucho ánimo!',
     })
-    await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
+    await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: t })
     return
   }
 
