@@ -1301,7 +1301,7 @@ function localDateLabel(utcDate: Date, tz: string): string {
  * skipDays lets subsequent calls skip already-shown days so the lead can see new options.
  * State is encoded in bot_next_question as: booking_slots:::NEXT_SKIP:::ISO1|ISO2|...|ISON
  */
-async function startBookingFlow(
+export async function startBookingFlow(
   admin: AdminClient,
   { leadId, conversationId, phone }: { leadId: string; conversationId: string; phone: string },
   skipDays = 0,
