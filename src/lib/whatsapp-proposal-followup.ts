@@ -152,7 +152,20 @@ async function enqueue(admin: AdminClient, hold: boolean, result: ProposalFollow
     }
 
     const message = await generateReactivationMessage(admin, { leadId, touch: 1, mode: 'proposal' })
-    if (!message) { result.skipped.push({ nombre, reason: 'no se pudo generar un mensaje seguro' }); continue }
+    if (!message) {
+      // Recorded and reported once, so this lead doesn't stay silently without a follow-up.
+      await admin.from('wa_outreach_queue').insert({
+        lead_id: leadId, phone: chat.phone, nombre, message: null, priority: PRIORITY, kind: 'proposal', touch: 1,
+        status: 'failed', error_msg: 'no se pudo generar un mensaje seguro',
+      })
+      await alertTeam(admin, {
+        title: `✍️ Escribile vos a ${nombre}`,
+        lines: ['Tiene una propuesta sin respuesta y Lidia no pudo armar un mensaje seguro de seguimiento.'],
+        path: `/leads/${leadId}`,
+      })
+      result.skipped.push({ nombre, reason: 'no se pudo generar un mensaje seguro' })
+      continue
+    }
 
     // At least a day of notice, so the team can stop it.
     const sendAt = nextSendDate(Math.max(Date.now() + DAY, chat.lastContact + QUIET_DAYS * DAY))

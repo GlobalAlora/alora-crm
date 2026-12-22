@@ -80,23 +80,24 @@ export async function generateReactivationMessage(
 
   try {
     const client = new Anthropic({ apiKey })
-    const response = await client.messages.create({
-      model: LEAD_AI_MODEL,
-      max_tokens: 400,
-      system,
-      messages: [{
-        role: 'user',
-        content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCHAT RECIENTE\n${loaded.chat || '(sin mensajes)'}\n\nEscribí el mensaje para retomar el contacto (intento ${touch}).`,
-      }],
-    })
-    const text = response.content.find(b => b.type === 'text')?.text?.trim().replace(/^["“]|["”]$/g, '').trim()
-    if (mode === 'nurture' && text && text.toUpperCase().startsWith(NOT_A_PROSPECT)) return NOT_A_PROSPECT
-    if (!text || text.length < 40 || text.length > 700) return null
-    if (FORBIDDEN_RE.test(text)) {
-      console.warn('[Reactivation] generated message rejected (commercial terms):', text.slice(0, 120))
-      return null
+    const messages: Anthropic.MessageParam[] = [{
+      role: 'user',
+      content: `CONTEXTO DEL LEAD\n${loaded.context}\n\nCHAT RECIENTE\n${loaded.chat || '(sin mensajes)'}\n\nEscribí el mensaje para retomar el contacto (intento ${touch}).`,
+    }]
+    // One rewrite: a marketplace's "ofertas" or a long first draft shouldn't leave the lead without a message.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await client.messages.create({ model: LEAD_AI_MODEL, max_tokens: 400, system, messages })
+      const text = response.content.find(b => b.type === 'text')?.text?.trim().replace(/^["“]|["”]$/g, '').trim()
+      if (mode === 'nurture' && text && text.toUpperCase().startsWith(NOT_A_PROSPECT)) return NOT_A_PROSPECT
+      if (!text) return null
+      if (text.length >= 40 && text.length <= 700 && !FORBIDDEN_RE.test(text)) return text
+      console.warn('[Reactivation] generated message rejected:', text.length, text.slice(0, 160))
+      messages.push(
+        { role: 'assistant', content: text },
+        { role: 'user', content: 'Reescribilo: menos de 500 caracteres y sin usar las palabras oferta, promo, gratis, descuento ni "sin cargo", sin montos ni porcentajes. Devolvé solo el mensaje.' },
+      )
     }
-    return text
+    return null
   } catch (err) {
     console.error('[Reactivation] generation failed:', err)
     return null
