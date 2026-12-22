@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { sendNewLeadAlert } from '@/lib/lead-alerts'
 
 export async function POST(req: NextRequest) {
   const secret = req.headers.get('x-webhook-secret')
@@ -80,6 +81,20 @@ export async function POST(req: NextRequest) {
     descripcion: `Lead recibido desde ${body.fuente === 'chatbot' ? 'chatbot' : 'formulario web'}`,
     metadata: body,
   })
+
+  // This path used to create the lead without telling anyone.
+  if (!isTestLead) {
+    await sendNewLeadAlert({
+      id: lead.id,
+      nombre: body.nombre.trim(),
+      email: body.email ?? null,
+      telefono: body.telefono ?? null,
+      empresa: body.empresa ?? null,
+      pais: body.pais ?? null,
+      fuente: body.fuente ?? 'formulario',
+      mensaje: body.mensaje ?? body.consulta ?? null,
+    })
+  }
 
   return NextResponse.json({ data: lead }, { status: 201 })
 }

@@ -28,7 +28,7 @@ const NO_REMINDER_STAGES = '(cliente_perdido,no_cualificado,testing,basura)'
  * leads.fecha_reunion is a timestamptz (JSON "2026-12-18T00:00:00+00:00") and reunion_hora a time
  * ("08:30:00"): take only the calendar day and HH:MM and read them as Argentina time.
  */
-function meetingMsOf(fecha: string, hora: string): number {
+export function meetingMsOf(fecha: string, hora: string): number {
   return new Date(`${String(fecha).slice(0, 10)}T${String(hora).slice(0, 5)}:00-03:00`).getTime()
 }
 
