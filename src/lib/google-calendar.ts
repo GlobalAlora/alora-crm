@@ -218,6 +218,24 @@ export interface DaySlots {
  * @param skipDays    Skip the first N days that have available slots (for "show more")
  */
 export async function getAvailableSlotsByDay(daysToShow = 2, skipDays = 0): Promise<DaySlots[]> {
+  const days = await getFreeSlotsByDay()
+  return days.slice(skipDays, skipDays + daysToShow).map(day => {
+    // Pick up to 2 from each half; if one is short, fill from the other
+    const isMorning = (slot: Date) => new Date(slot.getTime() + AR_OFFSET_MS).getUTCHours() < 13
+    const morning   = day.slots.filter(isMorning)
+    const afternoon = day.slots.filter(slot => !isMorning(slot))
+    const mPicks = morning.slice(0, 2)
+    const aPicks = afternoon.slice(0, 2)
+    const selected =
+      mPicks.length >= 2 && aPicks.length >= 2 ? [...mPicks, ...aPicks]
+      : mPicks.length < 2 ? [...mPicks, ...afternoon.slice(0, 4 - mPicks.length)]
+      : [...morning.slice(0, 4 - aPicks.length), ...aPicks]
+    return { ...day, slots: selected.sort((a, b) => a.getTime() - b.getTime()) }
+  })
+}
+
+/** EVERY open slot of the next 45 days, grouped by day. Use it to answer for a specific day or time. */
+export async function getFreeSlotsByDay(): Promise<DaySlots[]> {
   const calendarId = process.env.GOOGLE_CALENDAR_SUBJECT
   if (!calendarId) return []
 
@@ -228,7 +246,7 @@ export async function getAvailableSlotsByDay(daysToShow = 2, skipDays = 0): Prom
     const SLOT_MS       = 30 * 60 * 1000
     const MIN_NOTICE_MS = 2 * 60 * 60 * 1000
     const nowUTC        = new Date()
-    const rangeEnd      = new Date(nowUTC.getTime() + 30 * 24 * 60 * 60 * 1000)
+    const rangeEnd      = new Date(nowUTC.getTime() + 45 * 24 * 60 * 60 * 1000)
 
     const { data } = await calendar.freebusy.query({
       requestBody: { timeMin: nowUTC.toISOString(), timeMax: rangeEnd.toISOString(), items: [{ id: calendarId }] },
@@ -261,31 +279,18 @@ export async function getAvailableSlotsByDay(daysToShow = 2, skipDays = 0): Prom
     const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic']
 
     const result: DaySlots[] = []
-    let skipped = 0
     const todayAR = new Date(nowUTC.getTime() + AR_MS); todayAR.setHours(0, 0, 0, 0)
 
     // Start at d = 1 (tomorrow) — never offer same-day slots, regardless of
     // how many hours are left in the day.
-    for (let d = 1; d < 45 && result.length < daysToShow; d++) {
+    for (let d = 1; d < 45; d++) {
       const dayAR = new Date(todayAR.getTime() + d * 86_400_000)
       const dow   = dayAR.getDay()
       if (dow === 0 || dow === 6) continue
       if (isHolidayAR(new Date(dayAR.getTime() - AR_MS + 12 * 3_600_000))) continue
 
-      const morning   = slotsInRange(dayAR, 7, 13)
-      const afternoon = slotsInRange(dayAR, 13, 19)
-
-      // Pick up to 2 from each half; if one is short, fill from the other
-      let selected: Date[]
-      const mPicks = morning.slice(0, 2)
-      const aPicks = afternoon.slice(0, 2)
-      if      (mPicks.length >= 2 && aPicks.length >= 2) selected = [...mPicks, ...aPicks]
-      else if (mPicks.length < 2)  selected = [...mPicks, ...afternoon.slice(0, 4 - mPicks.length)]
-      else                          selected = [...morning.slice(0, 4 - aPicks.length), ...aPicks]
-      selected.sort((a, b) => a.getTime() - b.getTime())
-
+      const selected = [...slotsInRange(dayAR, 7, 13), ...slotsInRange(dayAR, 13, 19)]
       if (!selected.length) continue
-      if (skipped < skipDays) { skipped++; continue }
 
       result.push({
         dateLabel: `${days[dayAR.getDay()]} ${dayAR.getDate()} ${months[dayAR.getMonth()]}`,
@@ -296,7 +301,7 @@ export async function getAvailableSlotsByDay(daysToShow = 2, skipDays = 0): Prom
 
     return result
   } catch (err) {
-    console.error('[Calendar] getAvailableSlotsByDay failed:', err)
+    console.error('[Calendar] getFreeSlotsByDay failed:', err)
     return []
   }
 }

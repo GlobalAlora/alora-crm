@@ -4,7 +4,8 @@ import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { isHolidayAR } from '@/lib/holidays'
 import { announceMeeting } from '@/lib/meeting-reminders'
 import { matchFaqOrEscalate } from '@/lib/whatsapp-faq'
-import { getAvailableSlotsByDay, formatSlotAR, createCalendarEvent } from '@/lib/google-calendar'
+import { getAvailableSlotsByDay, getFreeSlotsByDay, formatSlotAR, createCalendarEvent } from '@/lib/google-calendar'
+import { parseSlotRequest, pickSlots, isWithin, weekdayOf, type SlotRequest, type LocalSlot, type Unavailable } from '@/lib/slot-request'
 import { sendGmail } from '@/lib/google-gmail'
 import { notifyAll } from '@/lib/push-notify'
 import { recordReunionInstance } from '@/lib/reuniones'
@@ -1407,7 +1408,7 @@ async function tryPreferredSlotBooking(
 
   // Look ahead up to 7 available days so we can find a requested day that is
   // a few days out (e.g. "viernes" when today is Monday)
-  const days = await getAvailableSlotsByDay(7, 0)
+  const days = (await getFreeSlotsByDay()).slice(0, 7)
   const allSlots: Date[] = days.flatMap(d => d.slots)
   if (!allSlots.length) return false
 
@@ -1495,6 +1496,131 @@ function findSlotByDayTime(trimmed: string, slots: Date[], tz: string): number {
   return -1
 }
 
+const _MONTHS_FULL = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre']
+
+/** "martes 29 de diciembre a las 09:30 hs", in the lead's timezone. */
+function slotLabel(slot: Date, tz: string, lang: Lang): string {
+  if (lang === 'en') {
+    const day = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'long', day: 'numeric' }).format(slot)
+    return `${day} at ${localHora(slot, tz)}`
+  }
+  const d = slotLocalParts(slot, tz)
+  return `${_DAYS_ES[d.getDay()]} ${d.getDate()} de ${_MONTHS_FULL[d.getMonth()]} a las ${localHora(slot, tz)} hs`
+}
+
+function toLocalSlot(at: Date, tz: string): LocalSlot {
+  const d = slotLocalParts(at, tz)
+  return { at, key: localDateKey(at, tz), minutes: d.getHours() * 60 + d.getMinutes() }
+}
+
+/** True when what they wrote is the slot already chosen ("sí, el martes 9:30"). */
+function isSameSlot(req: SlotRequest, slot: Date, tz: string): boolean {
+  const local = toLocalSlot(slot, tz)
+  if (req.sameDay) return false
+  if (req.weekday !== null ? weekdayOf(local.key) !== req.weekday : req.date !== null && req.date !== local.key) return false
+  if (req.weekStart && local.key < req.weekStart) return false
+  return (req.time === null || req.time === local.minutes) && isWithin(req, local)
+}
+
+type SlotChat = { leadId: string; conversationId: string; phone: string; lang: Lang }
+
+/** Sends the chosen slot back and waits for the yes (and the email, if we don't have it). */
+async function askToConfirm(admin: AdminClient, { leadId, conversationId, phone, lang }: SlotChat, slot: Date, intro: string, nextSkip: number, slotsStr: string): Promise<void> {
+  const { data: chooser } = await admin.from('leads').select('email').eq('id', leadId).maybeSingle()
+  const ask = chooser?.email
+    ? (lang === 'en'
+        ? 'Shall we confirm that time? Reply *Yes* to book it, or *Others* to see other options.'
+        : '¿Confirmamos esa fecha? Respondé *Sí* para agendar, o *Otros* para ver otros horarios.')
+    : (lang === 'en'
+        ? "Send me your email and I'll send you the invite with the link. To book without it reply *Yes*, or *Others* for other times."
+        : 'Pasame tu email y te mando la invitación con el link. Si preferís agendar sin mail respondé *Sí*, o *Otros* para ver otros horarios.')
+  const sent = await sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body: `${intro}\n\n${ask}` })
+  if (!sent) return
+  await admin.from('whatsapp_conversations')
+    .update({ bot_phase: 'booking', bot_next_question: `${BOOKING_CONFIRM_PREFIX}${slot.toISOString()}:::${nextSkip}:::${slotsStr}:::0` })
+    .eq('id', conversationId)
+}
+
+/**
+ * The lead asked for a day or time: check the whole calendar, not only the slots on screen.
+ * Returns false only when the calendar can't be read.
+ */
+async function offerRequestedSlot(admin: AdminClient, chat: SlotChat, request: SlotRequest, shown: Date[]): Promise<boolean> {
+  const { leadId, conversationId, phone, lang } = chat
+  const tz = timezoneFromPhone(phone)
+  const free = (await getFreeSlotsByDay()).flatMap(day => day.slots).map(at => toLocalSlot(at, tz))
+  if (!free.length) return false
+
+  const onScreen = shown.flatMap(s => free.filter(f => f.at.getTime() === s.getTime()))
+  let req = request
+  // After paging with "otros", "el jueves" means the Thursday they are looking at.
+  if (req.weekday !== null) {
+    const visible = onScreen.find(f => weekdayOf(f.key) === req.weekday)
+    if (visible && req.date && visible.key > req.date) req = { ...req, date: visible.key }
+  }
+
+  const visibleTime = req.time !== null && !req.date && !req.weekStart
+    ? onScreen.find(f => f.minutes === req.time && isWithin(req, f)) ?? null
+    : null
+  const { exact, options, reason } = visibleTime
+    ? { exact: visibleTime, options: [] as LocalSlot[], reason: null }
+    : pickSlots(free, req, localDateKey(new Date(), tz))
+
+  if (exact) {
+    const label = slotLabel(exact.at, tz, lang)
+    await askToConfirm(admin, chat, exact.at, lang === 'en' ? `Yes! *${label}* is available 🗓️` : `¡Sí! El *${label}* está libre 🗓️`, 0, exact.at.toISOString())
+    return true
+  }
+  if (!options.length) return false
+
+  const asked = req.date ? new Date(`${req.date}T12:00:00Z`) : null
+  const day = asked ? `${_DAYS_ES[asked.getUTCDay()]} ${asked.getUTCDate()} de ${_MONTHS_FULL[asked.getUTCMonth()]}` : ''
+  const hhmm = req.time !== null ? `${String(Math.floor(req.time / 60)).padStart(2, '0')}:${String(req.time % 60).padStart(2, '0')}` : ''
+  const hasWindow = req.from !== null || req.to !== null
+  const nearest = lang === 'en' ? 'The closest I have:' : 'Lo más cercano que tengo:'
+  const why: Record<Unavailable, string> = lang === 'en'
+    ? {
+        busy: `${hhmm} is already taken that day. These are open:`,
+        full: `I have nothing left that day. ${nearest}`,
+        weekend: `We don't take calls on weekends. ${nearest}`,
+        holiday: `We're off that day (holiday) 🎄 ${nearest}`,
+        same_day: `I can't book for today any more. ${nearest}`,
+        too_far: `My calendar isn't open that far yet. ${nearest}`,
+        hours: 'Calls are during business hours 🕘 This is what I have:',
+      }
+    : {
+        busy: `El ${day} a las ${hhmm} ya está ocupado. Ese día tengo:`,
+        full: `El ${day} ya no me queda lugar${hasWindow ? ' en ese horario' : ''}. ${nearest}`,
+        weekend: `Los fines de semana no hacemos llamadas. ${nearest}`,
+        holiday: `Ese día no atendemos (es feriado) 🎄 ${nearest}`,
+        same_day: `Para hoy ya no llego a agendar. ${nearest}`,
+        too_far: `Todavía no tengo la agenda abierta para esa fecha. ${nearest}`,
+        hours: 'Las llamadas son en horario comercial 🕘 Esto es lo que tengo:',
+      }
+  const intro = reason ? why[reason]
+    : req.date ? (lang === 'en' ? 'This is what I have that day:' : `El ${day} tengo estos horarios:`)
+    : req.time !== null && options.every(o => o.minutes === req.time) ? (lang === 'en' ? `At ${hhmm} I have these days:` : `A las ${hhmm} tengo estos días:`)
+    : (lang === 'en' ? 'These are the times I have:' : 'Estos son los horarios que tengo:')
+
+  const lines: string[] = []
+  options.forEach((option, i) => {
+    if (i === 0 || option.key !== options[i - 1].key) lines.push(`${i ? '\n' : ''}📅 *${localDateLabel(option.at, tz)}*`)
+    lines.push(`${SLOT_EMOJIS[i]} ${localHora(option.at, tz)} hs`)
+  })
+  const nums = options.map((_, i) => `*${i + 1}*`).join(', ')
+  const body = `${intro}\n\n${lines.join('\n')}\n\n` + (lang === 'en'
+    ? `Reply with the number that works for you (${nums}), or type *"others"* for more dates.`
+    : `Respondé con el número del horario que te quede bien (${nums}) o escribí *"otros"* para ver más fechas.`)
+
+  const sent = await sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body })
+  if (sent) {
+    await admin.from('whatsapp_conversations')
+      .update({ bot_phase: 'booking', bot_next_question: `${BOOKING_SLOTS_PREFIX}0:::${options.map(o => o.at.toISOString()).join('|')}` })
+      .eq('id', conversationId)
+  }
+  return true
+}
+
 /**
  * Handles the lead's slot selection or "otros" request.
  * State format in bot_next_question: booking_slots:::NEXT_SKIP:::ISO1|ISO2|...|ISON
@@ -1556,6 +1682,11 @@ async function handleBookingPhase(
 
   const slots = slotsStr.split('|').filter(Boolean).map(s => new Date(s))
   const trimmed = text?.trim() ?? ''
+
+  // A day or time of their own ("lunes 28 a las 11?") wins over everything below: otherwise "a las 3"
+  // is read as option 3 and unlisted times are rejected without looking at the calendar.
+  const request = parseSlotRequest(trimmed, localDateKey(new Date(), tz), slots.length)
+  if (request && await offerRequestedSlot(admin, { leadId, conversationId, phone, lang }, request, slots)) return
 
   // Re-engage warmly when stored slots are expired OR lead returns after 6+ hours with a greeting.
   // We query the last OUTBOUND message time directly — convo.last_message_at is updated to "now"
@@ -1647,8 +1778,8 @@ async function handleBookingPhase(
             ? 'Our calls are scheduled during business hours 🕘 Here are the available times:\n\n'
             : 'Las llamadas son en horario comercial 🕘 Estos son los horarios disponibles:\n\n')
         : (lang === 'en'
-            ? "We don't have availability at that time, but here are the closest slots:\n\n"
-            : 'No tenemos disponibilidad a esa hora, pero acá van los horarios más cercanos:\n\n')
+            ? 'These are the times I have:\n\n'
+            : 'Estos son los horarios que tengo:\n\n')
       await startBookingFlow(admin, { leadId, conversationId, phone }, nextSkip, prefix, lang)
       return
     }
@@ -1790,28 +1921,8 @@ async function handleBookingPhase(
       lang === 'en' ? "We're off that day (holiday) 🎄 Here are other times:\n\n" : 'Ese día no atendemos (es feriado) 🎄 Te paso otros horarios:\n\n', lang)
     return
   }
-  const { hora } = formatSlotAR(slot)
-
-  const daysFull   = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
-  const monthsFull = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
-  const ar = new Date(slot.getTime() - 3 * 60 * 60 * 1000)
-  const fullLabel = `${daysFull[ar.getDay()]} ${ar.getDate()} de ${monthsFull[ar.getMonth()]} a las ${hora} hs`
-
-  const confirmState = `${BOOKING_CONFIRM_PREFIX}${slot.toISOString()}:::${nextSkip}:::${slotsStr}:::0`
-  const { data: chooser } = await admin.from('leads').select('email').eq('id', leadId).maybeSingle()
-  const ask = chooser?.email
-    ? (lang === 'en'
-        ? 'Shall we confirm that time? Reply *Yes* to book it, or *Others* to see other options.'
-        : '¿Confirmamos esa fecha? Respondé *Sí* para agendar, o *Otros* para ver otros horarios.')
-    : (lang === 'en'
-        ? "Send me your email and I'll send you the invite with the link. To book without it reply *Yes*, or *Others* for other times."
-        : 'Pasame tu email y te mando la invitación con el link. Si preferís agendar sin mail respondé *Sí*, o *Otros* para ver otros horarios.')
-  const sentQ = await sendOutboundWhatsAppMessage(admin, {
-    conversationId, leadId, phone,
-    body: `${lang === 'en' ? 'You chose' : 'Elegiste el'} *${fullLabel}* 🗓️\n\n${ask}`,
-  })
-  if (!sentQ) return
-  await admin.from('whatsapp_conversations').update({ bot_next_question: confirmState }).eq('id', conversationId)
+  const label = slotLabel(slot, tz, lang)
+  await askToConfirm(admin, { leadId, conversationId, phone, lang }, slot, `${lang === 'en' ? 'You chose' : 'Elegiste el'} *${label}* 🗓️`, nextSkip, slotsStr)
 }
 
 async function bookConfirmedSlot(
@@ -1872,13 +1983,14 @@ async function bookConfirmedSlot(
     const fullLabel = `${daysFull[ar.getDay()]} ${ar.getDate()} de ${monthsFull[ar.getMonth()]} a las ${hora} hs`
 
     const meetLink = result.meetLink ?? result.eventUrl ?? null
+    const leadLabel = slotLabel(slot, timezoneFromPhone(phone), lang)
     const confirmation = lang === 'en'
-      ? `Meeting confirmed! 🎉\n\n📅 ${fullLabel}\n\n`
+      ? `Meeting confirmed! 🎉\n\n📅 ${leadLabel}\n\n`
         + `Walo will join at that time to chat about what you need 💛\n\n`
         + (meetLink ? `🔗 Meeting link: ${meetLink}\n\n` : '')
         + (lead.email ? `We're sending an invite to ${lead.email} with the meeting details.\n\n` : '')
         + 'If you need to reschedule or have any questions, feel free to write 🙂'
-      : `¡Reunión confirmada! 🎉\n\n📅 ${fullLabel}\n\n`
+      : `¡Reunión confirmada! 🎉\n\n📅 ${leadLabel}\n\n`
         + `Walo se va a conectar en ese horario para charlar sobre lo que necesitás 💛\n\n`
         + (meetLink ? `🔗 Link de la reunión: ${meetLink}\n\n` : '')
         + (lead.email ? `Te mandamos una invitación a ${lead.email} con el detalle de la reunión.\n\n` : '')
@@ -2143,11 +2255,24 @@ async function handleBookingConfirmation(
     return
   }
 
-  const book = () => bookConfirmedSlot(admin, { leadId, conversationId, phone, slot: new Date(selectedISO), lang })
+  const tz = timezoneFromPhone(phone)
+  const selected = new Date(selectedISO)
+  const request = parseSlotRequest(trimmed, localDateKey(new Date(), tz), 0)
+  // "Sí, pero a las 11" must not book the slot chosen before.
+  const asksOtherTime = !!request && !isSameSlot(request, selected, tz)
+
+  const book = () => bookConfirmedSlot(admin, { leadId, conversationId, phone, slot: selected, lang })
   const email = trimmed.match(EMAIL_IN_TEXT_RE)?.[0]
   if (email) await admin.from('leads').update({ email }).eq('id', leadId)
   // "No tengo mail" starts with "no" but is a yes to the time: check it before wantsChange.
-  else if (NO_EMAIL_RE.test(trimmed)) { await book(); return }
+  else if (!asksOtherTime && NO_EMAIL_RE.test(trimmed)) { await book(); return }
+
+  if (request && asksOtherTime) {
+    // "Mejor a las 11" without a day means the same day.
+    const req = !request.date && !request.weekStart ? { ...request, date: localDateKey(selected, tz) } : request
+    const shown = slotsStr.split('|').filter(Boolean).map(s => new Date(s))
+    if (await offerRequestedSlot(admin, { leadId, conversationId, phone, lang }, req, shown)) return
+  }
 
   const wantsChange = /^(no\b|otros|cambiar|otro|otra|diferente|ver m[aá]s|quiero otro|ninguno)\b/i.test(trimmed)
     || /\b(otro horario|otra fecha|cambiar horario|cambiar fecha|otros horarios|m[aá]s opciones)\b/i.test(trimmed)
@@ -2179,15 +2304,11 @@ async function handleBookingConfirmation(
 
   const YES_RE = /^(s[ií]i*|dale|confirmo|confirmado|ok|listo|perfecto|va|b[aá]rbaro|de una|buen[ií]simo|claro|genial|excelente|re bien|yes|yep|yeah|confirmed|confirm|sounds good|sure|great|perfect|absolutely|definitely)(?!\p{L})/iu
   // With several bubbles ("hola" + "sí") the yes may not be on the first line.
-  const confirmed = YES_RE.test(trimmed) || (!trimmed.includes('?') && trimmed.split('\n').some(line => YES_RE.test(line.trim())))
+  const restated = !!request && !asksOtherTime && request.time !== null
+  const confirmed = YES_RE.test(trimmed) || (!trimmed.includes('?') && (restated || trimmed.split('\n').some(line => YES_RE.test(line.trim()))))
 
   if (!confirmed) {
-    const slot = new Date(selectedISO)
-    const { hora } = formatSlotAR(slot)
-    const daysFull   = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']
-    const monthsFull = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
-    const ar = new Date(slot.getTime() - 3 * 60 * 60 * 1000)
-    const fullLabel = `${daysFull[ar.getDay()]} ${ar.getDate()} de ${monthsFull[ar.getMonth()]} a las ${hora} hs`
+    const fullLabel = slotLabel(selected, tz, lang)
     const confirmLine = lang === 'en'
       ? `To confirm *${fullLabel}*, reply *Yes* — or if you'd prefer another time, type *Others* 🙂`
       : `Para confirmar el *${fullLabel}*, respondé *Sí* — o si preferís otro horario, escribí *Otros* 🙂`
