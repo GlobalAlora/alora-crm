@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { isHolidayAR } from '@/lib/holidays'
+import { announceMeeting } from '@/lib/meeting-reminders'
 import { matchFaqOrEscalate } from '@/lib/whatsapp-faq'
 import { getAvailableSlotsByDay, formatSlotAR, createCalendarEvent } from '@/lib/google-calendar'
 import { sendGmail } from '@/lib/google-gmail'
@@ -1887,6 +1888,9 @@ async function bookConfirmedSlot(
     // Lidia stays active after confirming: the lead may write before/during the call (handlePostBookingMessage
     // alerts the team in that window). followup_count=2 keeps the generic "¿seguís por ahí?" reminder away.
     if (sentConf) await admin.from('whatsapp_conversations').update({ bot_phase: 'faq', bot_next_question: null, followup_count: 2 }).eq('id', conversationId)
+
+    // WhatsApp to Walo right away: a booked meeting nobody knows about is a lost lead.
+    await announceMeeting(admin, leadId).catch(err => console.error('[Booking] announce failed:', err))
 
     // Push notification to the team
     notifyAll({

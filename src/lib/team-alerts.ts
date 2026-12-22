@@ -11,17 +11,18 @@ const CRM_URL = 'https://alora-crm.vercel.app'
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
-export async function sendTeamWhatsApp(admin: AdminClient, phone: string, body: string): Promise<void> {
+/** Returns false if it couldn't be sent, so the caller can retry later. */
+export async function sendTeamWhatsApp(admin: AdminClient, phone: string, body: string): Promise<boolean> {
   const { data: existing } = await admin.from('whatsapp_conversations').select('id').eq('phone_number', phone).maybeSingle()
   let conversationId = (existing?.id ?? null) as string | null
   if (!conversationId) {
     const { data: newId } = await admin.rpc('upsert_wa_conversation', { p_phone: phone, p_lead_id: null, p_last_text: body.slice(0, 100) })
     conversationId = (newId ?? null) as string | null
   }
-  if (!conversationId) return
+  if (!conversationId) return false
   // Internal chat: Lidia must never answer a team member's replies.
   await admin.from('whatsapp_conversations').update({ bot_active: false }).eq('id', conversationId)
-  await sendOutboundWhatsAppMessage(admin, { conversationId, leadId: null, phone, body })
+  return !!(await sendOutboundWhatsAppMessage(admin, { conversationId, leadId: null, phone, body }))
 }
 
 /**
