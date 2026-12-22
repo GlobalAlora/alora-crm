@@ -10,6 +10,8 @@ export interface SendOutboundParams {
   phone: string
   body: string
   agentId?: string | null
+  /** Only for the single "no te escribimos más" confirmation. */
+  allowOptedOut?: boolean
 }
 
 /**
@@ -17,7 +19,17 @@ export interface SendOutboundParams {
  * the message status + conversation preview. Shared by the manual "reply
  * from the chat" flow and the automated qualifying bot.
  */
-export async function sendOutboundWhatsAppMessage(admin: AdminClient, { conversationId, leadId, phone, body, agentId }: SendOutboundParams): Promise<{ id: string } | null> {
+export async function sendOutboundWhatsAppMessage(admin: AdminClient, { conversationId, leadId, phone, body, agentId, allowOptedOut }: SendOutboundParams): Promise<{ id: string } | null> {
+  // Single choke point for the opt-out: bot replies, reminders and campaigns all pass through here.
+  // A person writing from the CRM (agentId set) can still do it on purpose.
+  if (!agentId && !allowOptedOut) {
+    const { data: conv } = await admin.from('whatsapp_conversations').select('opted_out_at').eq('id', conversationId).maybeSingle()
+    if (conv?.opted_out_at) {
+      console.log(`[WhatsApp] Envío automático bloqueado: ${phone} pidió que no le escriban`)
+      return null
+    }
+  }
+
   const { data: savedMsg, error: insertError } = await admin
     .from('wa_messages')
     .insert({

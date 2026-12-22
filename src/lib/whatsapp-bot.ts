@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
+import { isHolidayAR } from '@/lib/holidays'
 import { matchFaqOrEscalate } from '@/lib/whatsapp-faq'
 import { getAvailableSlotsByDay, formatSlotAR, createCalendarEvent } from '@/lib/google-calendar'
 import { sendGmail } from '@/lib/google-gmail'
@@ -1605,7 +1606,8 @@ async function handleBookingPhase(
   }
 
   // Lead wants to see different dates
-  const wantsOthers = /^(otro|otros|ninguno|ninguna|no puedo|no me|no sirve|más|mas|ver más|ver mas|otras fechas)/i.test(trimmed)
+  const wantsOthers = /^(otro|otros|ninguno|ninguna|no puedo|no me (queda|sirve|viene|cierra)|no sirve|ver más|ver mas|otras fechas)/i.test(trimmed)
+    || /^m[aá]s( (horarios?|opciones|fechas))?\s*[.!]*$/i.test(trimmed)
     || /\b(otro|otros|ninguno|más (fecha|horario|dia|opcion)|otra fecha)\b/i.test(trimmed)
     || /^(other|others|none|can't make|doesn't work|more options|see more|other dates)/i.test(trimmed)
     || /\b(other time|other slot|other date|more times|more dates|different time)\b/i.test(trimmed)
@@ -1731,15 +1733,13 @@ async function handleBookingPhase(
         // list dumped again with zero acknowledgment of the question.
         const aiReply = await answerQuestionWhileBrowsingSlots(admin, { conversationId, lang })
         if (aiReply.quiere_parar) {
-          // Soft "not right now" — leave bot_active alone (don't pause) so the
-          // normal WhatsApp follow-up cron (30min/24h of silence) still checks
-          // back in later, same as any other conversation that goes quiet.
           await sendOutboundWhatsAppMessage(admin, {
             conversationId, leadId, phone,
             body: lang === 'en'
               ? "Understood, no problem! Whenever you're ready, just write to us — we'll be here 💛"
               : '¡Entendido, sin problema! Cuando quieras retomar, escribinos tranquilo — acá vamos a estar 💛',
           })
+          await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: trimmed })
           return
         }
         questionAnswer = aiReply.mensaje
@@ -1770,36 +1770,31 @@ async function handleBookingPhase(
         return
       }
 
-      // Genuinely unclear reply — never escalate/pause here, LIDIA's job is to
-      // land the booking, not hand it off. First unclear reply gets a plain
-      // nudge; from the second one on, she reads the real conversation and
-      // responds to whatever they actually said, then insists on picking a
-      // time — repeats that (never the raw slot list again) for as long as it
-      // takes, instead of dead-ending in a human queue.
+      // Genuinely unclear reply — never escalate here, LIDIA's job is to land the booking. She reads the
+      // real conversation and responds to what they actually said; the fixed nudge is only a fallback.
       const fallbackNudge = lang === 'en'
         ? 'Just reply with the number of the time that works best for you 😊 (or write *others* to see different options)'
         : 'Respondé con el número del horario que más te quede bien 😊 (o escribí *otros* para ver opciones diferentes)'
 
-      // A short unclear reply ("ok", "hola") gets the plain nudge; anything that reads like a real sentence
-      // is answered from the conversation — never a canned "elegí un número" to someone who said
-      // their project is on hold.
-      let body = fallbackNudge
-      if (attempt > 0 || trimmed.split(/\s+/).filter(Boolean).length >= 3) {
-        const aiReply = await answerQuestionWhileBrowsingSlots(admin, { conversationId, lang })
+      // People often send two or three bubbles in a row: only the last one gets answered.
+      await new Promise(resolve => setTimeout(resolve, 5000))
+      const { data: latestIn } = await admin
+        .from('wa_messages').select('body').eq('conversation_id', conversationId).eq('direction', 'inbound')
+        .order('created_at', { ascending: false }).limit(1).maybeSingle()
+      if (latestIn && (latestIn.body ?? '').trim() !== trimmed) return
+
+      const aiReply = await answerQuestionWhileBrowsingSlots(admin, { conversationId, lang })
         if (aiReply.quiere_parar) {
-          // Soft "not right now" — leave bot_active alone (don't pause) so the
-          // normal WhatsApp follow-up cron (30min/24h of silence) still checks
-          // back in later, same as any other conversation that goes quiet.
           await sendOutboundWhatsAppMessage(admin, {
             conversationId, leadId, phone,
             body: lang === 'en'
               ? "Understood, no problem! Whenever you're ready, just write to us — we'll be here 💛"
               : '¡Entendido, sin problema! Cuando quieras retomar, escribinos tranquilo — acá vamos a estar 💛',
           })
+          await pauseAfterDisengagement(admin, { leadId, conversationId, phone, text: trimmed })
           return
         }
-        body = aiReply.mensaje || fallbackNudge
-      }
+      const body = aiReply.mensaje || fallbackNudge
 
       const sent = await sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body })
       if (sent) {
@@ -1811,6 +1806,11 @@ async function handleBookingPhase(
   }
 
   const slot = slots[idx]
+  if (isHolidayAR(slot)) {
+    await startBookingFlow(admin, { leadId, conversationId, phone }, 0,
+      lang === 'en' ? "We're off that day (holiday) 🎄 Here are other times:\n\n" : 'Ese día no atendemos (es feriado) 🎄 Te paso otros horarios:\n\n', lang)
+    return
+  }
   const { hora } = formatSlotAR(slot)
 
   const daysFull   = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado']

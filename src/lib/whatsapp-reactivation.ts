@@ -29,6 +29,9 @@ export async function reactivationSkipReason(admin: AdminClient, leadId: string)
     return 'ya tiene una reunión agendada'
   }
   if (await isClientLead(admin, leadId)) return 'es cliente'
+  const { count: optedOut } = await admin.from('whatsapp_conversations')
+    .select('id', { count: 'exact', head: true }).eq('lead_id', leadId).not('opted_out_at', 'is', null)
+  if (optedOut) return 'pidió que no le escriban más'
   return null
 }
 

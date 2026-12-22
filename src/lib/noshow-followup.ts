@@ -3,6 +3,7 @@ import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
+import { isHolidayAR } from '@/lib/holidays'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -26,7 +27,7 @@ const MSG_2 = 'Hola de nuevo. Como no pudimos conectarnos y no recibimos respues
 export async function runNoshowFollowups(admin: AdminClient): Promise<{ sent: number; checked: number }> {
   // Never message leads in the middle of the night: 09:00–21:00 ART only.
   const arHour = new Date(Date.now() - 3 * 3_600_000).getUTCHours()
-  if (arHour < 9 || arHour >= 21) return { sent: 0, checked: 0 }
+  if (arHour < 9 || arHour >= 21 || isHolidayAR()) return { sent: 0, checked: 0 }
 
   const since = new Date(Date.now() - MAX_AGE_DAYS * 86_400_000).toISOString()
   const { data: leads } = await admin

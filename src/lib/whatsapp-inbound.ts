@@ -3,6 +3,9 @@ import { extractLeadInfoFromConversation } from '@/lib/ai-lead-extract'
 import { runBot } from '@/lib/whatsapp-bot'
 import { findExistingLeadByPhone } from '@/lib/whatsapp-lead-lookup'
 import { notifyAll } from '@/lib/push-notify'
+import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
+import { alertTeam } from '@/lib/team-alerts'
+import { isOptOut } from '@/lib/whatsapp-optout'
 import { PAISES, SERVICIOS } from '@/types'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -107,6 +110,15 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
     url:   `/leads/${leadId}`,
   }).catch(() => {})
 
+  // "No me escriban más" is handled here, before the bot: it applies whether Lidia is active or not.
+  const { data: optState } = await admin
+    .from('whatsapp_conversations').select('opted_out_at').eq('id', convId).maybeSingle()
+  if (optState?.opted_out_at) return // already asked us to stop: never answer automatically
+  if (isOptOut(text)) {
+    await registerOptOut(admin, { leadId, conversationId: convId, phone, text: text as string, label: leadLabel })
+    return
+  }
+
   // Skip AI enrichment when the bot is in qualifying_ai — Sonnet 5 already extracts
   // all fields there via tool_use. Running both is redundant and wastes a Haiku call.
   const { data: convoState } = await admin
@@ -123,6 +135,34 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
 
   await runBot(admin, { leadId, conversationId: convId, phone, text }).catch((err) => {
     console.error('[WhatsApp] Bot failed:', err instanceof Error ? err.message : err)
+  })
+}
+
+async function registerOptOut(
+  admin: AdminClient,
+  { leadId, conversationId, phone, text, label }: { leadId: string; conversationId: string; phone: string; text: string; label: string },
+): Promise<void> {
+  await admin.from('whatsapp_conversations')
+    .update({ opted_out_at: new Date().toISOString(), bot_active: false, bot_phase: 'faq', bot_next_question: null })
+    .eq('id', conversationId)
+  await admin.from('wa_outreach_queue')
+    .update({ status: 'skipped', error_msg: 'pidió que no le escriban más' })
+    .eq('phone', phone).eq('status', 'pending')
+
+  await sendOutboundWhatsAppMessage(admin, {
+    conversationId, leadId, phone, allowOptedOut: true,
+    body: 'Entendido, no te vamos a escribir más. Disculpá las molestias.',
+  })
+
+  const clean = text.replace(/\s+/g, ' ').slice(0, 200)
+  await admin.from('activities').insert({
+    lead_id: leadId, user_id: null, tipo: 'nota',
+    descripcion: `[Lidia] Pidió que no le escriban más: «${clean}». Bloqueados todos los envíos automáticos a este número.`,
+  })
+  await alertTeam(admin, {
+    title: `🚫 ${label} pidió que no le escriban más`,
+    lines: [`«${clean}»`, 'Quedaron bloqueados los envíos automáticos a ese número.'],
+    path: `/leads/${leadId}`,
   })
 }
 

@@ -12,6 +12,7 @@
  */
 
 import { google } from 'googleapis'
+import { isHolidayAR } from '@/lib/holidays'
 
 // Argentina is UTC-3 (no DST)
 const TZ = 'America/Argentina/Buenos_Aires'
@@ -269,6 +270,7 @@ export async function getAvailableSlotsByDay(daysToShow = 2, skipDays = 0): Prom
       const dayAR = new Date(todayAR.getTime() + d * 86_400_000)
       const dow   = dayAR.getDay()
       if (dow === 0 || dow === 6) continue
+      if (isHolidayAR(new Date(dayAR.getTime() - AR_MS + 12 * 3_600_000))) continue
 
       const morning   = slotsInRange(dayAR, 7, 13)
       const afternoon = slotsInRange(dayAR, 13, 19)

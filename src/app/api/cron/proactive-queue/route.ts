@@ -4,6 +4,7 @@ import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
+import { isHolidayAR } from '@/lib/holidays'
 import { nurtureSkipReason } from '@/lib/whatsapp-nurture'
 import {
   generateReactivationMessage,
@@ -27,6 +28,8 @@ export async function GET(req: NextRequest) {
   if (secret && req.headers.get('authorization') !== `Bearer ${secret}`) {
     return NextResponse.json({ error: 'No autorizado' }, { status: 401 })
   }
+
+  if (isHolidayAR()) return NextResponse.json({ status: 'ok', message: 'Feriado: no se envían mensajes' })
 
   const admin = createAdminClient()
   const skipped: string[] = []

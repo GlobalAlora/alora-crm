@@ -2,6 +2,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { isClientLead, detectLanguage } from '@/lib/whatsapp-bot'
 import { notifyAll } from '@/lib/push-notify'
+import { isHolidayAR } from '@/lib/holidays'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -32,10 +33,22 @@ interface StaleConversation {
  * Replying resets followup_count back to 0 (see recordInboundWhatsAppMessage).
  */
 export async function runWhatsAppFollowUps(admin: AdminClient): Promise<{ sent: number; checked: number }> {
+  if (isHolidayAR()) return { sent: 0, checked: 0 }
+
+  // Chats that are part of a Lidia campaign (reactivation / nurture) already have their own second
+  // message: the generic "¿seguís por ahí?" on top of it, after they replied, reads as harassment.
+  const { data: campaign, error: campaignError } = await admin.from('wa_outreach_queue').select('phone')
+  if (campaignError) {
+    console.error('[WhatsApp] Follow-ups skipped, could not read the outreach queue:', campaignError.message)
+    return { sent: 0, checked: 0 }
+  }
+  const inCampaign = new Set((campaign ?? []).map(r => r.phone))
+
   const { data: candidates, error } = await admin
     .from('whatsapp_conversations')
     .select('id, phone_number, lead_id, last_message_at, followup_count')
     .eq('bot_active', true)
+    .is('opted_out_at', null)
     .eq('last_message_direction', 'outbound')
     .lt('followup_count', FOLLOWUP_TEXT.length)
 
@@ -52,6 +65,7 @@ export async function runWhatsAppFollowUps(admin: AdminClient): Promise<{ sent: 
     const hoursSince = (now - new Date(conv.last_message_at).getTime()) / 3_600_000
     const threshold = FOLLOWUP_HOURS[conv.followup_count]
     if (hoursSince < threshold) continue
+    if (inCampaign.has(conv.phone_number)) continue
 
     // Never follow up on disqualified leads — they've been ruled out, silence is intentional.
     if (conv.lead_id) {
