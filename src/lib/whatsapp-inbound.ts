@@ -6,6 +6,7 @@ import { notifyAll } from '@/lib/push-notify'
 import { sendOutboundWhatsAppMessage } from '@/lib/whatsapp-outbound'
 import { alertTeam } from '@/lib/team-alerts'
 import { isOptOut } from '@/lib/whatsapp-optout'
+import { BURST_WAIT_MS, resolveBurst } from '@/lib/whatsapp-burst'
 import { PAISES, SERVICIOS } from '@/types'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -70,7 +71,7 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
   // INSERT the single source of truth, so two near-simultaneous deliveries
   // of the same WhatsApp message (Baileys retries on decrypt failures) can
   // never both proceed past this point, no matter how close together they run.
-  const { error: msgError } = await admin
+  const { data: saved, error: msgError } = await admin
     .from('wa_messages')
     .insert({
       conversation_id: convId,
@@ -82,6 +83,8 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
       media_type:      mediaType ?? null,
       media_url:       mediaUrl ?? null,
     })
+    .select('id')
+    .single()
 
   if (msgError) {
     if (msgError.code === '23505') {
@@ -119,6 +122,31 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
     return
   }
 
+  if (mediaType === 'sticker' && !text) return
+
+  // Let the lead finish writing: only the last message of a burst reaches the bot, with all their text.
+  await new Promise(resolve => setTimeout(resolve, BURST_WAIT_MS))
+  const { data: recent } = await admin
+    .from('wa_messages')
+    .select('id, body, media_type, created_at')
+    .eq('conversation_id', convId)
+    .eq('direction', 'inbound')
+    .order('created_at', { ascending: false })
+    .limit(12)
+  const burst = recent && saved ? resolveBurst(recent, saved.id) : (text ?? '')
+  if (burst === null) return
+  const botText = burst || null
+
+  // Only files (image, document, video): say once that we can't open them, not once per file.
+  if (!botText) {
+    const { count: alreadySaid } = await admin
+      .from('wa_messages').select('id', { count: 'exact', head: true })
+      .eq('conversation_id', convId).eq('direction', 'outbound')
+      .or('body.ilike.%no puedo abrir archivos%,body.ilike.%open files%')
+      .gt('created_at', new Date(Date.now() - 3_600_000).toISOString())
+    if (alreadySaid) return
+  }
+
   // Skip AI enrichment when the bot is in qualifying_ai — Sonnet 5 already extracts
   // all fields there via tool_use. Running both is redundant and wastes a Haiku call.
   const { data: convoState } = await admin
@@ -133,7 +161,7 @@ export async function recordInboundWhatsAppMessage(admin: AdminClient, msg: Inbo
     })
   }
 
-  await runBot(admin, { leadId, conversationId: convId, phone, text }).catch((err) => {
+  await runBot(admin, { leadId, conversationId: convId, phone, text: botText }).catch((err) => {
     console.error('[WhatsApp] Bot failed:', err instanceof Error ? err.message : err)
   })
 }

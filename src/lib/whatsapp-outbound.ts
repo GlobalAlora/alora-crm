@@ -30,6 +30,19 @@ export async function sendOutboundWhatsAppMessage(admin: AdminClient, { conversa
     }
   }
 
+  // An automated reply identical to the last thing in the chat, minutes ago, is a repeat, not an answer.
+  if (!agentId) {
+    const { data: last } = await admin
+      .from('wa_messages').select('id, direction, body, status, created_at')
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle()
+    if (last && last.direction === 'outbound' && last.body === body && last.status !== 'failed'
+      && Date.now() - Date.parse(last.created_at) < 3 * 60_000) {
+      console.log(`[WhatsApp] Repetido no enviado a ${phone}`)
+      return { id: last.id }
+    }
+  }
+
   const { data: savedMsg, error: insertError } = await admin
     .from('wa_messages')
     .insert({

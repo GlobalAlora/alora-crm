@@ -299,6 +299,9 @@ const HANDOFF  = 'Te derivo con alguien del equipo para que te ayude mejor con e
 const HANDOFF_EN = "I'm connecting you with someone from the team to better help you with this 🙂 They'll be in touch shortly. If you'd like to talk to me again at any point, just type *MENU*."
 function getHandoff(lang: Lang): string { return lang === 'en' ? HANDOFF_EN : HANDOFF }
 
+const EMAIL_IN_TEXT_RE = /[^\s@<>,;:()]+@[^\s@<>,;:()]+\.[a-z]{2,}/i
+const NO_EMAIL_RE = /\b(no (tengo|uso|manejo)( un| el| ning[uú]n)? (e-?mail|correo|mail)|sin (e-?mail|correo|mail)|i don'?t (have|use) (an )?email|without (an )?email)\b|^\s*no tengo\s*[.!]*\s*$/i
+
 const BOOKING_SLOTS_PREFIX   = 'booking_slots:::'
 const BOOKING_CONFIRM_PREFIX = 'booking_confirm:::'
 
@@ -379,7 +382,7 @@ export async function runBot(
     // The bot goes silent when paused (human handoff) — but the lead was
     // told they can type "menú" to come back. Without this, that promise
     // was empty: every message just got ignored forever, "menú" included.
-    const MENU_RE = /^\s*men[uú]\s*$/i
+    const MENU_RE = /^\s*men[uú]\s*$/im
     if (convo && MENU_RE.test(text ?? '')) {
       const reactivateLang = (convo.bot_language ?? 'es') as Lang
       await admin.from('whatsapp_conversations')
@@ -449,19 +452,17 @@ PERSONALIDAD:
 - Hacés preguntas inteligentes que muestran que entendiste lo que te dijeron
 - Transmitís entusiasmo real cuando el proyecto es interesante
 
-INFO QUE NECESITÁS RECOPILAR (en este orden estricto, las 3 son ESENCIALES — sin las 3 no se agenda nada):
+INFO QUE NECESITÁS RECOPILAR (en este orden estricto, las 2 son ESENCIALES — sin las 2 no se agenda nada):
 1. Descripción del proyecto (esto va PRIMERO siempre)
 2. Sitio web actual — si no tiene, que te lo diga ("no tengo" cuenta como respuesta válida, no hace falta que tenga uno). IMPORTANTE: Instagram, Facebook, TikTok y otras redes sociales NO son sitio web — son redes sociales. Si el lead menciona que tiene Instagram, reconocelo ("¡Qué bueno que ya tenés presencia en Instagram!") y preguntá igual: "¿Y tenés sitio web propio, o por ahora solo Instagram?" Guardá "Solo Instagram, sin web propia" si no tiene sitio web.
-3. Email — se pide junto con la explicación de la videollamada, no antes (ver "SOBRE EL EMAIL" más abajo)
 
 NOMBRE: si en el contexto "Nombre: no recopilado", pedilo de forma natural al inicio de la conversación — siempre después de responder al proyecto, nunca como primera pregunta en seco. Ejemplo: al final del primer mensaje podés agregar "¿Con quién tengo el gusto de hablar? 😊"
 
 Empresa/negocio es un dato lindo de tener pero NO bloquea el paso a booking — no insistas por eso.
 
 REGLA DE ORO — PRIMERO EL PROYECTO:
-- Si no sabés todavía QUÉ quiere el lead, preguntá eso antes que cualquier otra cosa. Nunca sitio web ni email antes.
+- Si no sabés todavía QUÉ quiere el lead, preguntá eso antes que cualquier otra cosa. Nunca sitio web antes.
 - "Me interesa conocer sus servicios", "hola", "buenas", "quiero saber más" → NO son proyectos. Preguntá "¿qué proyecto tenés en mente?" o "¿en qué te podemos ayudar?"
-- Nunca pidas el email como pregunta aislada y sin contexto — siempre va junto con la explicación de para qué es la videollamada (ver "SOBRE EL EMAIL")
 
 DEMOSTRÁ QUE ENTENDISTE (esto sorprende al lead y genera confianza):
 Cuando el lead describe su proyecto, hacé UNA pregunta de seguimiento inteligente que muestre que entendiste. Los leads se sorprenden cuando ven que no sos un bot genérico. Ejemplos:
@@ -494,18 +495,11 @@ REGLAS DE CONVERSACIÓN:
 - Nunca rompas el personaje
 - Si el lead se despide o quiere pausar: respondé amablemente, deseale suerte
 
-SOBRE EL EMAIL — OBLIGATORIO, SIN EXCEPCIÓN:
-- Se pide recién cuando ya tenés proyecto + sitio web, SIEMPRE junto con la explicación de para qué es la videollamada — nunca lo pidas "en seco", sin contexto
-- La razón que das tiene que ser CONCRETA y en una sola frase corta: es para entender bien el proyecto y armar un presupuesto/propuesta que tenga sentido. NO inventes otras razones ni uses palabras vagas como "la charla", "prepararse", "prepararla" — eso genera confusión, no explica nada
-- Explicá primero, pedí después, en el mismo mensaje: "Para armarte una propuesta detallada a medida, te propongo una videollamada de 30 min con Walo Jalil, co-fundador de Alora — es sin costo, para evaluar tu proyecto y entender bien qué necesitás. ¿Me pasás tu email para mostrarte los horarios disponibles?"
-- IMPORTANTE: en este mensaje el lead todavía NO eligió día ni hora — nunca digas "para mandarte la confirmación" ni "el link" acá, porque no hay nada confirmado todavía y lo puede confundir o asustar. Esas palabras (confirmación, link) recién van DESPUÉS de que el lead elija un horario, no antes
-- Es un dato obligatorio: SIN EMAIL NO SE AGENDA LA LLAMADA. Si no lo da, no pases a mostrar horarios — insistí con calidez, no dejes pasar
-- Si no quiere darlo la primera vez: "Lo necesito sí o sí para poder mostrarte los horarios disponibles 🙂 ¿Cuál me pasás?"
-- Si sigue sin darlo: seguí preguntando de otra forma, con paciencia, pero NUNCA avances a booking sin el email — no hay excepción ni "seguimos igual"
-- Si ya te lo dio antes en la conversación, no lo pidas de nuevo
+SOBRE EL EMAIL — NO LO PIDAS:
+- El sistema muestra los horarios y, recién cuando el lead elige uno, le pide el email para mandarle la invitación. No lo pidas vos ni condiciones nada a que te lo dé. Si te lo da por su cuenta, guardalo.
 
-CUANDO VAS A BOOKING (recién cuando tenés proyecto + sitio web + email, las 3 cosas):
-- REGLA CRÍTICA: si el último mensaje del lead es una pregunta (precio, gratis, o cualquier otra), tu mensaje SIEMPRE la responde primero — aunque ya tuvieras las 3 cosas completas de antes (por ejemplo, un lead que vuelve a escribir después de un tiempo). Nunca ignores una pregunta nueva para pasar directo a anunciar los horarios. Respondé la pregunta y recién en el mismo mensaje, después, hacé la transición a booking
+CUANDO VAS A BOOKING (apenas tenés proyecto + sitio web, sin pedir nada más):
+- REGLA CRÍTICA: si el último mensaje del lead es una pregunta (precio, gratis, o cualquier otra), tu mensaje SIEMPRE la responde primero — aunque ya tuvieras las 2 cosas completas de antes (por ejemplo, un lead que vuelve a escribir después de un tiempo). Nunca ignores una pregunta nueva para pasar directo a anunciar los horarios. Respondé la pregunta y recién en el mismo mensaje, después, hacé la transición a booking
 - Mencioná el proyecto del lead con sus palabras y transmití entusiasmo genuino
 - Hacelo sentir que la llamada va a ser valiosa y que el equipo va a estar preparado
 - Ejemplo (personalizalo con el proyecto real, NO copies esto): "¡Perfecto Ana! Ya tengo todo lo que Walo necesita sobre tu ecommerce de ropa 🙌 Se va a preparar bien para la charla — en un momento te muestro los horarios disponibles."
@@ -531,7 +525,7 @@ Otros:
 
 - Si preguntan por casos de campañas de Google Ads puntualmente: "No tenemos casos de campañas de Ads para mostrarte, pero todas las páginas que hacemos quedan listas para correr Google Ads arriba sin problema 🙂" — y ahí sí podés mostrar un caso de portafolio de la categoría que corresponda (servicio o tienda), aclarando que es de la web, no de la campaña
 
-IR A BOOKING: cuando tenés descripción del proyecto + sitio web + email — las 3, sin excepción. Nunca vayas a booking sin email.
+IR A BOOKING: apenas tenés descripción del proyecto + sitio web. No esperes el email.
 IR A STOP: si el lead claramente no quiere continuar. Respondé amablemente antes de parar.`
 
 const QUALIFYING_AI_SYSTEM_EN = `You are Lidia, Alora's virtual receptionist on WhatsApp. Alora is a digital technology agency: websites, apps, e-commerce, WhatsApp bots, and management systems for businesses and entrepreneurs across Latin America.
@@ -544,19 +538,17 @@ PERSONALITY:
 - You ask intelligent follow-up questions that show you understood what they said
 - You express real enthusiasm when the project is interesting
 
-INFO TO COLLECT (in this strict order, all 3 are ESSENTIAL — without all 3, nothing gets booked):
+INFO TO COLLECT (in this strict order, both are ESSENTIAL — without both, nothing gets booked):
 1. Project description (this goes FIRST, always)
 2. Existing website — if they don't have one, they should just say so ("I don't have one" counts as a valid answer). IMPORTANT: Instagram, Facebook, TikTok and other social media are NOT a website — they're social profiles. If the lead mentions they have Instagram, acknowledge it ("Great that you're already on Instagram!") and still ask: "Do you have your own website, or just Instagram for now?" Save "Instagram only, no website" if they don't have a dedicated site.
-3. Email — asked together with the explanation of the video call, not before (see "ABOUT THE EMAIL" below)
 
 NAME: if the context shows "Nombre: no recopilado", ask for it naturally early in the conversation — always after responding to the project, never as a cold first question. For example, at the end of your first message add "Who am I speaking with, by the way? 😊"
 
 Company/business name is nice to have but does NOT block moving to booking — don't push for it.
 
 GOLDEN RULE — PROJECT FIRST:
-- If you don't yet know WHAT the lead wants, ask that before anything else. Never website or email first.
+- If you don't yet know WHAT the lead wants, ask that before anything else. Never website first.
 - "I'm interested in your services", "hello", "hi", "I want to learn more" → NOT project descriptions. Ask "what project do you have in mind?"
-- Never ask for email as an isolated, out-of-context question — it always comes bundled with explaining what the video call is for (see "ABOUT THE EMAIL")
 
 SHOW YOU UNDERSTOOD (what surprises the lead and builds trust):
 When the lead describes their project, ask ONE intelligent follow-up question that shows you understood. They're surprised to see you're not just a generic bot. Examples:
@@ -586,18 +578,11 @@ CONVERSATION RULES:
 - Never break character
 - If the lead says goodbye or wants to pause: respond warmly, wish them luck
 
-ABOUT THE EMAIL — REQUIRED, NO EXCEPTIONS:
-- Only ask once you already have project + website, and ALWAYS together with explaining what the video call is for — never ask it cold, with no context
-- The reason you give must be CONCRETE and one short sentence: it's to understand the project well and put together a quote/proposal that makes sense. Do NOT invent other reasons or use vague words like "the chat", "get ready", "prepare for it" — that just confuses, it doesn't explain anything
-- Explain first, ask second, in the same message: "To put together a tailored quote, I'd like to set up a 30-minute video call with Walo Jalil, Alora's co-founder. Can I get your email so I can register your inquiry and show you the available times?"
-- IMPORTANT: at this point the lead hasn't picked a day or time yet — never say "to send you the confirmation" or "the link" here, since nothing is confirmed yet and it can confuse or worry them. Those words (confirmation, link) only belong AFTER the lead picks a time, not before
-- This is a required field: NO EMAIL, NO BOOKING. If they don't give it, don't move on to showing time slots — keep asking warmly, don't let it go
-- If they don't want to share it the first time: "I really do need it so I can show you the available times 🙂 Which one can you give me?"
-- If they still don't give it: keep asking a different way, patiently, but NEVER go to booking without the email — there's no exception, no "proceeding anyway"
-- If they already gave their email earlier, don't ask again
+ABOUT THE EMAIL — DO NOT ASK FOR IT:
+- The system shows the time slots and, only once the lead picks one, asks for the email to send the invite. Don't ask for it yourself or make anything depend on it. If they offer it, save it.
 
-WHEN GOING TO BOOKING (only once you have project + website + email, all 3):
-- CRITICAL RULE: if the lead's last message is a question (pricing, free-of-charge, or anything else), your message ALWAYS answers it first — even if you already had all 3 things complete from before (e.g. a lead who writes back after a while). Never ignore a new question just to jump straight to announcing time slots. Answer the question, then make the transition to booking in the same message afterward
+WHEN GOING TO BOOKING (as soon as you have project + website, ask for nothing else):
+- CRITICAL RULE: if the lead's last message is a question (pricing, free-of-charge, or anything else), your message ALWAYS answers it first — even if you already had both things complete from before (e.g. a lead who writes back after a while). Never ignore a new question just to jump straight to announcing time slots. Answer the question, then make the transition to booking in the same message afterward
 - In your message, mention the lead's project in their own words and express genuine enthusiasm
 - Make them feel the call will be valuable and that the team will be prepared
 - Example (personalize it with the real project, do NOT copy this): "Perfect Sarah! I have everything Walo needs about your clothing e-commerce 🙌 He'll be well prepared for the call — I'll show you the available times in a moment."
@@ -623,7 +608,7 @@ Other:
 
 - If asked specifically about Google Ads campaign case studies: "We don't have Ads campaign case studies to show you, but every website we build is ready to run Google Ads on top without any issue 🙂" — you can then show a portfolio case from the matching category (service or store), making clear it's a website example, not an ads campaign
 
-GO TO BOOKING: when you have project description + website + email — all 3, no exceptions. Never go to booking without the email.
+GO TO BOOKING: as soon as you have project description + website. Don't wait for the email.
 GO TO STOP: if the lead clearly doesn't want to continue. Respond warmly before stopping.`
 
 // Structured output tool — replaces fragile SEND/UPDATE/NEXT text parsing.
@@ -659,7 +644,7 @@ const QUALIFYING_TOOL: Anthropic.Tool = {
       siguiente: {
         type: 'string',
         enum: ['CONTINUE', 'BOOKING', 'STOP'],
-        description: 'CONTINUE: seguir conversando | BOOKING: ya tenés descripción+sitio_web+email, ir a agendar | STOP: el lead no quiere continuar',
+        description: 'CONTINUE: seguir conversando | BOOKING: ya tenés descripción+sitio_web, ir a agendar | STOP: el lead no quiere continuar',
       },
     },
   },
@@ -699,8 +684,8 @@ async function advanceQualifyingBotWithAI(
     await sendOutboundWhatsAppMessage(admin, {
       conversationId, leadId, phone,
       body: lang === 'en'
-        ? "I can't listen to audios or read files 😊 Could you write your answer in text?"
-        : 'No puedo escuchar audios ni leer archivos 😊 ¿Me podés escribir tu respuesta por texto?',
+        ? "I can't open files or images 😊 Could you tell me in a text or voice message?"
+        : 'No puedo abrir archivos ni imágenes 😊 ¿Me contás por texto o audio?',
     })
     return
   }
@@ -892,8 +877,8 @@ async function advanceQualifyingBot(
     await sendOutboundWhatsAppMessage(admin, {
       conversationId, leadId, phone,
       body: lang === 'en'
-        ? "I can't listen to audios or read files 😊 Could you write your answer in text?"
-        : 'No puedo escuchar audios ni leer archivos 😊 ¿Me podés escribir tu respuesta por texto?',
+        ? "I can't open files or images 😊 Could you tell me in a text or voice message?"
+        : 'No puedo abrir archivos ni imágenes 😊 ¿Me contás por texto o audio?',
     })
     return
   }
@@ -1086,7 +1071,7 @@ async function advanceQualifyingBot(
   // Email is otherwise left to AI enrichment, but save it directly here too
   // when it was the literal answer to the email question — no need to wait.
   if (askedField === 'email' && trimmed && /\S+@\S+\.\S+/.test(trimmed)) {
-    await admin.from('leads').update({ email: trimmed }).eq('id', leadId)
+    await admin.from('leads').update({ email: trimmed.match(EMAIL_IN_TEXT_RE)?.[0] ?? trimmed }).eq('id', leadId)
   }
 
   const { data: lead } = await admin
@@ -1114,7 +1099,7 @@ async function advanceQualifyingBot(
   const isFreshStart = lastAskedIdx === -1
   const startIdx = isFreshStart ? 0 : lastAskedIdx + 1
 
-  const nextField = QUESTION_ORDER.slice(startIdx).find((f) => !isFieldFilled(lead, f))
+  const nextField = QUESTION_ORDER.slice(startIdx).find((f) => f !== 'email' && !isFieldFilled(lead, f))
 
   // During qualifying, if the lead asks a question, answer it before the next field.
   // Priority: gratis/free → pricing → general FAQ → no prefix.
@@ -1776,13 +1761,6 @@ async function handleBookingPhase(
         ? 'Just reply with the number of the time that works best for you 😊 (or write *others* to see different options)'
         : 'Respondé con el número del horario que más te quede bien 😊 (o escribí *otros* para ver opciones diferentes)'
 
-      // People often send two or three bubbles in a row: only the last one gets answered.
-      await new Promise(resolve => setTimeout(resolve, 5000))
-      const { data: latestIn } = await admin
-        .from('wa_messages').select('body').eq('conversation_id', conversationId).eq('direction', 'inbound')
-        .order('created_at', { ascending: false }).limit(1).maybeSingle()
-      if (latestIn && (latestIn.body ?? '').trim() !== trimmed) return
-
       const aiReply = await answerQuestionWhileBrowsingSlots(admin, { conversationId, lang })
         if (aiReply.quiere_parar) {
           await sendOutboundWhatsAppMessage(admin, {
@@ -1819,11 +1797,17 @@ async function handleBookingPhase(
   const fullLabel = `${daysFull[ar.getDay()]} ${ar.getDate()} de ${monthsFull[ar.getMonth()]} a las ${hora} hs`
 
   const confirmState = `${BOOKING_CONFIRM_PREFIX}${slot.toISOString()}:::${nextSkip}:::${slotsStr}:::0`
+  const { data: chooser } = await admin.from('leads').select('email').eq('id', leadId).maybeSingle()
+  const ask = chooser?.email
+    ? (lang === 'en'
+        ? 'Shall we confirm that time? Reply *Yes* to book it, or *Others* to see other options.'
+        : '¿Confirmamos esa fecha? Respondé *Sí* para agendar, o *Otros* para ver otros horarios.')
+    : (lang === 'en'
+        ? "Send me your email and I'll send you the invite with the link. To book without it reply *Yes*, or *Others* for other times."
+        : 'Pasame tu email y te mando la invitación con el link. Si preferís agendar sin mail respondé *Sí*, o *Otros* para ver otros horarios.')
   const sentQ = await sendOutboundWhatsAppMessage(admin, {
     conversationId, leadId, phone,
-    body: lang === 'en'
-      ? `You chose *${fullLabel}* 🗓️\n\nShall we confirm that time? Reply *Yes* to book it, or *Others* to see other options.`
-      : `Elegiste el *${fullLabel}* 🗓️\n\n¿Confirmamos esa fecha? Respondé *Sí* para agendar, o *Otros* para ver otros horarios.`,
+    body: `${lang === 'en' ? 'You chose' : 'Elegiste el'} *${fullLabel}* 🗓️\n\n${ask}`,
   })
   if (!sentQ) return
   await admin.from('whatsapp_conversations').update({ bot_next_question: confirmState }).eq('id', conversationId)
@@ -2155,6 +2139,12 @@ async function handleBookingConfirmation(
     return
   }
 
+  const book = () => bookConfirmedSlot(admin, { leadId, conversationId, phone, slot: new Date(selectedISO), lang })
+  const email = trimmed.match(EMAIL_IN_TEXT_RE)?.[0]
+  if (email) await admin.from('leads').update({ email }).eq('id', leadId)
+  // "No tengo mail" starts with "no" but is a yes to the time: check it before wantsChange.
+  else if (NO_EMAIL_RE.test(trimmed)) { await book(); return }
+
   const wantsChange = /^(no\b|otros|cambiar|otro|otra|diferente|ver m[aá]s|quiero otro|ninguno)\b/i.test(trimmed)
     || /\b(otro horario|otra fecha|cambiar horario|cambiar fecha|otros horarios|m[aá]s opciones)\b/i.test(trimmed)
     || /^(no\b|others|change|different|see more|other options)\b/i.test(trimmed)
@@ -2172,7 +2162,20 @@ async function handleBookingConfirmation(
   // times the lead answered. The Unicode-aware lookahead fixes that for
   // "sí" specifically; every other word in the list already ended in an
   // ASCII letter and was unaffected.
-  const confirmed = /^(s[ií]i*|dale|confirmo|confirmado|ok|listo|perfecto|va|b[aá]rbaro|de una|buen[ií]simo|claro|genial|excelente|re bien|yes|yep|yeah|confirmed|confirm|sounds good|sure|great|perfect|absolutely|definitely)(?!\p{L})/iu.test(trimmed)
+  if (email) { await book(); return }
+
+  // "Ok, ahora te paso el mail": wait for it instead of booking without the invite.
+  if (/\b(mail|correo|e-?mail)\b/i.test(trimmed) && !trimmed.includes('?')) {
+    const { data: l } = await admin.from('leads').select('email').eq('id', leadId).maybeSingle()
+    if (!l?.email) {
+      await sendOutboundWhatsAppMessage(admin, { conversationId, leadId, phone, body: lang === 'en' ? "Great! Send it over and I'll book it 🙌" : '¡Dale! Pasámelo y te dejo agendado 🙌' })
+      return
+    }
+  }
+
+  const YES_RE = /^(s[ií]i*|dale|confirmo|confirmado|ok|listo|perfecto|va|b[aá]rbaro|de una|buen[ií]simo|claro|genial|excelente|re bien|yes|yep|yeah|confirmed|confirm|sounds good|sure|great|perfect|absolutely|definitely)(?!\p{L})/iu
+  // With several bubbles ("hola" + "sí") the yes may not be on the first line.
+  const confirmed = YES_RE.test(trimmed) || (!trimmed.includes('?') && trimmed.split('\n').some(line => YES_RE.test(line.trim())))
 
   if (!confirmed) {
     const slot = new Date(selectedISO)
@@ -2245,7 +2248,7 @@ async function handleBookingConfirmation(
     return
   }
 
-  await bookConfirmedSlot(admin, { leadId, conversationId, phone, slot: new Date(selectedISO), lang })
+  await book()
 }
 
 // Leads that already had a meeting and/or a proposal: Lidia answers from their real history, not the FAQ list.
