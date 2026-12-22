@@ -6,6 +6,7 @@ import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
 import { isHolidayAR } from '@/lib/holidays'
 import { nurtureSkipReason } from '@/lib/whatsapp-nurture'
+import { proposalSkipReason, proposalChat, postponeUntil, PROPOSAL_NUDGE_DAYS } from '@/lib/whatsapp-proposal-followup'
 import {
   generateReactivationMessage,
   reactivationSkipReason,
@@ -99,6 +100,18 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
       const nurtureReason = await nurtureSkipReason(admin, item.lead_id)
       if (nurtureReason) return markSkipped(admin, item.id, nurtureReason)
     }
+    if (item.kind === 'proposal') {
+      const proposalReason = await proposalSkipReason(admin, item.lead_id)
+      if (proposalReason) return markSkipped(admin, item.id, proposalReason)
+      const chat = await proposalChat(admin, item.lead_id)
+      if (chat.waitingOnUs) return markSkipped(admin, item.id, 'el lead escribió y está sin responder')
+      const later = postponeUntil(chat.lastContact)
+      if (later) {
+        // Someone was talking to them: keep it queued and try again after a quiet week.
+        await admin.from('wa_outreach_queue').update({ not_before: later.toISOString() }).eq('id', item.id)
+        return { type: 'skipped', reason: 'hubo contacto reciente: se pospone' }
+      }
+    }
   }
 
   // ── Conversation ──────────────────────────────────────────────────────────────────────────────
@@ -134,7 +147,7 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   }
 
   // ── Message ───────────────────────────────────────────────────────────────────────────────────
-  const mode: OutreachMode = item.kind === 'nurture' ? 'nurture' : 'reactivation'
+  const mode: OutreachMode = item.kind === 'nurture' || item.kind === 'proposal' ? item.kind : 'reactivation'
   let body = item.message
   if (!body && item.lead_id) body = await generateReactivationMessage(admin, { leadId: item.lead_id, touch: item.touch, mode })
   if (!body) return markFailed(admin, item.id, 'No se pudo generar un mensaje seguro (no se envía uno genérico)')
@@ -168,7 +181,7 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
   if (item.lead_id) {
     await admin.from('activities').insert({
       lead_id: item.lead_id, user_id: null, tipo: 'nota',
-      descripcion: `[Lidia] ${mode === 'nurture' ? 'Seguimiento de lead que se enfrió' : 'Reactivación'} (intento ${item.touch}) enviado: «${body.replace(/\s+/g, ' ').slice(0, 220)}»`,
+      descripcion: `[Lidia] ${mode === 'nurture' ? 'Seguimiento de lead que se enfrió' : mode === 'proposal' ? 'Seguimiento de propuesta' : 'Reactivación'} (intento ${item.touch}) enviado: «${body.replace(/\s+/g, ' ').slice(0, 220)}»`,
       metadata: { source: mode, touch: item.touch },
     })
 
@@ -178,7 +191,7 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
       if (!nextTouch) {
         await admin.from('wa_outreach_queue').insert({
           lead_id: item.lead_id, phone: item.phone, nombre: item.nombre, priority: item.priority, kind: mode,
-          touch: 2, message: null, not_before: new Date(Date.now() + REACTIVATION_NUDGE_DAYS * 86_400_000).toISOString(),
+          touch: 2, message: null, not_before: new Date(Date.now() + (mode === 'proposal' ? PROPOSAL_NUDGE_DAYS : REACTIVATION_NUDGE_DAYS) * 86_400_000).toISOString(),
         })
       }
     }

@@ -44,7 +44,7 @@ export async function reactivationSkipReason(admin: AdminClient, leadId: string)
  * reactivation: lead que ya tuvo reunión y/o propuesta y se enfrió.
  * nurture: lead entrante que le escribió a Alora, charló con Lidia y dejó de contestar (nunca se reunió).
  */
-export type OutreachMode = 'reactivation' | 'nurture'
+export type OutreachMode = 'reactivation' | 'nurture' | 'proposal'
 
 /** Returned by the nurture generator when the chat shows the person is not a real prospect. */
 export const NOT_A_PROSPECT = 'NO_APLICA'
@@ -61,6 +61,7 @@ export async function generateReactivationMessage(
   if (!loaded) return null
 
   const system = mode === 'nurture' ? nurturePrompt(loaded.firstName, touch) :
+    mode === 'proposal' ? proposalPrompt(loaded.firstName, touch) :
     'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el mensaje con el que RETOMÁS el contacto con un lead que se enfrió ' +
     '(tuvo reunión y/o propuesta hace tiempo y dejó de responder). Objetivo único: que acepte una llamada de 30 minutos con Walo.\n\n' +
     'REGLAS:\n' +
@@ -100,6 +101,26 @@ export async function generateReactivationMessage(
     console.error('[Reactivation] generation failed:', err)
     return null
   }
+}
+
+/** Follow-up of a proposal Alora already sent. */
+function proposalPrompt(firstName: string | null, touch: number): string {
+  return (
+    'Sos Lidia, la asistente de WhatsApp de Alora (agencia de desarrollo digital). Escribís el SEGUIMIENTO de una propuesta que Alora ya le envió a este lead. ' +
+    'Objetivo único: que acepte una llamada de 30 minutos con Walo para repasarla y resolver dudas.\n\n' +
+    'REGLAS:\n' +
+    '- Español rioplatense (vos). Cálido, humano, de persona a persona. Máximo 1 emoji.\n' +
+    `- ${firstName ? `Empezá saludando a ${firstName} por su nombre` : 'Saludá sin inventar el nombre'}. Ya se conocen: presentate como Lidia de Alora en media línea, sin explicar quién es Alora.\n` +
+    '- Mencioná algo CONCRETO de su proyecto y, si en el chat dijo algo sobre la propuesta o sus tiempos, retomalo. No afirmes que la leyó ni inventes lo que opinó.\n' +
+    '- En el chat puede haber mensajes recientes nuestros sin respuesta: NO los repitas ni los menciones, entrá por otro lado y sin reproche.\n' +
+    '- Ofrecé algo útil para destrabar la decisión: repasar dudas de alcance, plazos o por qué etapa empezar. Los ajustes los ve Walo en la llamada; no prometas ninguno.\n' +
+    '- PROHIBIDO mencionar precios, montos, porcentajes, condiciones comerciales, descuentos o urgencias.\n' +
+    '- No escribas horarios ni "respondé con un número": el sistema los agrega justo después. Cerrá avisando que le dejás algunos horarios abajo.\n' +
+    (touch >= 2
+      ? '- SEGUNDO y último intento: 1 o 2 oraciones. Si ahora no es el momento, invitalo a decirlo con confianza (sirve saberlo). No digas "te escribo por última vez".\n'
+      : '- PRIMER intento: 2 a 3 oraciones.\n') +
+    '- Devolvé SOLO el texto del mensaje, sin comillas ni explicaciones.'
+  )
 }
 
 function nurturePrompt(firstName: string | null, touch: number): string {
@@ -150,7 +171,7 @@ export async function enqueueReactivation(
 
     // One outreach cycle per lead, whichever mode started it.
     const { data: already } = await admin
-      .from('wa_outreach_queue').select('id').eq('lead_id', leadId).in('kind', ['reactivation', 'nurture']).limit(1).maybeSingle()
+      .from('wa_outreach_queue').select('id').eq('lead_id', leadId).in('kind', ['reactivation', 'nurture', 'proposal']).limit(1).maybeSingle()
     if (already) { results.push({ lead_id: leadId, status: 'skipped', reason: 'ya está en la cola de reactivación' }); continue }
 
     const [{ data: lead }, { data: conv }] = await Promise.all([
