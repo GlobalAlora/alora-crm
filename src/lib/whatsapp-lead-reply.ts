@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { clip } from '@/lib/clip'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -17,13 +18,14 @@ export interface LeadReply {
 const ACTIONS: LeadReplyAction[] = ['reply_and_offer_slots', 'reply_only', 'escalate', 'close']
 
 function plain(html: string, max: number): string {
-  return html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+  const text = html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim()
+  return clip(text, max)
 }
 
 const ASISTENCIA_LABEL: Record<string, string> = {
   se_presento:     'se presentó',
   no_se_presento:  'NO se presentó a la reunión',
-  cancelada_alora: 'la reunión la CANCELÓ ALORA, no el lead (hubo que disculparse)',
+  cancelada_alora: 'la reunión la canceló Alora, no el lead (el motivo está en el chat)',
   cancelada_lead:  'el lead canceló la reunión',
   reagendo:        'el lead reagendó la reunión',
 }
@@ -89,7 +91,7 @@ export async function loadLeadContext(
 
   const chat = (msgsRes.data ?? []).slice().reverse()
     .filter(m => m.body)
-    .map(m => `[${String(m.created_at).slice(0, 10)}] ${m.direction === 'inbound' ? 'Lead' : 'Alora'}: ${m.body!.slice(0, 500)}`)
+    .map(m => `[${String(m.created_at).slice(0, 10)}] ${m.direction === 'inbound' ? 'Lead' : 'Alora'}: ${clip(m.body!, 500)}`)
     .join('\n')
 
   const firstName = lead.nombre && !lead.nombre.startsWith('+') ? lead.nombre.split(' ')[0] : null
