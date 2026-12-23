@@ -4,6 +4,7 @@ import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
 import { isHolidayAR } from '@/lib/holidays'
+import { outreachBlock } from '@/lib/outreach-guard'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -66,6 +67,18 @@ export async function runNoshowFollowups(admin: AdminClient): Promise<{ sent: nu
     const step2 = activities?.find(a => a.descripcion.includes(MARKER_2))
 
     if (step2) continue
+
+    const block = await outreachBlock(admin, lead.id)
+    if (block) {
+      // The step-2 marker closes the sequence, so a closed chat isn't re-read every 30 minutes.
+      if ('reason' in block) {
+        await admin.from('activities').insert({
+          lead_id: lead.id, user_id: null, tipo: 'nota',
+          descripcion: `${MARKER_2} Lidia no escribe por la no presentación: ${block.reason}.`,
+        })
+      }
+      continue
+    }
 
     const firstName = lead.nombre && !lead.nombre.startsWith('+') ? lead.nombre.split(' ')[0] : null
 

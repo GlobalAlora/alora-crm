@@ -5,6 +5,7 @@ import { startBookingFlow } from '@/lib/whatsapp-bot'
 import { getAvailableSlotsByDay } from '@/lib/google-calendar'
 import { alertTeam } from '@/lib/team-alerts'
 import { isHolidayAR } from '@/lib/holidays'
+import { outreachBlock } from '@/lib/outreach-guard'
 import { nurtureSkipReason } from '@/lib/whatsapp-nurture'
 import { proposalSkipReason, proposalChat, postponeUntil, PROPOSAL_NUDGE_DAYS } from '@/lib/whatsapp-proposal-followup'
 import {
@@ -111,6 +112,14 @@ async function processItem(admin: AdminClient, item: QueueItem): Promise<Outcome
         await admin.from('wa_outreach_queue').update({ not_before: later.toISOString() }).eq('id', item.id)
         return { type: 'skipped', reason: 'hubo contacto reciente: se pospone' }
       }
+    }
+
+    // Every kind and every touch, including drafts written days ago.
+    const block = await outreachBlock(admin, item.lead_id)
+    if (block && 'reason' in block) return markSkipped(admin, item.id, block.reason)
+    if (block) {
+      await admin.from('wa_outreach_queue').update({ not_before: new Date(Date.now() + 3 * 3_600_000).toISOString() }).eq('id', item.id)
+      return { type: 'skipped', reason: block.retry }
     }
   }
 

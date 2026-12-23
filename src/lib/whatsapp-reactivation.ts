@@ -3,6 +3,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { normalizePhone } from '@/lib/whatsapp'
 import { isClientLead } from '@/lib/whatsapp-bot'
 import { LEAD_AI_MODEL, loadLeadContext } from '@/lib/whatsapp-lead-reply'
+import { outreachBlock } from '@/lib/outreach-guard'
 
 type AdminClient = ReturnType<typeof createAdminClient>
 
@@ -69,7 +70,7 @@ export async function generateReactivationMessage(
     `- ${loaded.firstName ? `Empezá saludando a ${loaded.firstName} por su nombre` : 'Saludá sin inventar el nombre'} y presentate como Lidia de Alora solo si no hay mensajes tuyos previos en el chat.\n` +
     '- Mencioná algo CONCRETO de su caso, tomado del contexto (el proyecto, lo que pidió, lo último que hablaron). Si el contexto no da nada concreto, no inventes: hablá en general.\n' +
     '- Si la asistencia a la reunión figura "sin registrar", NO afirmes que charlaron: hablá de "la reunión que habíamos agendado". Si el chat muestra un problema que le impidió conectarse o una reprogramación pendiente, reconocelo con empatía y ofrecé reagendar.\n' +
-    '- Si la reunión la CANCELÓ ALORA, empezá pidiendo disculpas sinceras por eso y ofrecé reagendar. Si el lead NO se presentó, no se lo reproches: "no pudimos conectarnos".\n' +
+    '- Si la reunión la canceló Alora por un problema nuestro (mirá el chat), pedí disculpas por eso y ofrecé reagendar. No te disculpes ni propongas lo contrario de lo que Alora ya le aconsejó en el chat. Si el lead NO se presentó, no se lo reproches: "no pudimos conectarnos".\n' +
     '- Reconocé el tiempo que pasó sin culpar ni presionar. Motivo honesto para escribir: cierre de año / planificar el próximo período. NO inventes novedades, promociones, descuentos, plazos ni urgencias.\n' +
     '- PROHIBIDO mencionar precios, montos, porcentajes o condiciones comerciales.\n' +
     '- No escribas horarios ni "respondé con un número": el sistema los agrega justo después de tu texto. Cerrá invitando a ver la propuesta/el proyecto en una llamada corta con Walo y avisando que le dejás algunos horarios abajo.\n' +
@@ -184,6 +185,18 @@ export async function enqueueReactivation(
     const phone = rawPhone ? normalizePhone(rawPhone) : null
     const nombre = [lead?.nombre, lead?.apellido].filter(Boolean).join(' ') + (lead?.empresa ? ` — ${lead.empresa}` : '')
     if (!phone) { results.push({ lead_id: leadId, status: 'skipped', reason: 'sin teléfono', nombre }); continue }
+
+    const block = await outreachBlock(admin, leadId)
+    if (block && 'retry' in block) { results.push({ lead_id: leadId, status: 'skipped', reason: block.retry, nombre, phone }); continue }
+    if (block) {
+      // Stored so the daily job doesn't re-evaluate (and re-pay for) the same chat.
+      await admin.from('wa_outreach_queue').insert({
+        lead_id: leadId, phone, nombre: nombre || null, message: null, priority, kind: mode, touch: 1,
+        status: 'skipped', error_msg: block.reason,
+      })
+      results.push({ lead_id: leadId, status: 'skipped', reason: block.reason, nombre, phone })
+      continue
+    }
 
     const message = await generateReactivationMessage(admin, { leadId, touch: 1, mode })
     if (!message) { results.push({ lead_id: leadId, status: 'skipped', reason: 'no se pudo generar un mensaje seguro', nombre, phone }); continue }
